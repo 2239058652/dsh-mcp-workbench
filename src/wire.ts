@@ -95,7 +95,7 @@ export interface McpServerView {
   fiberPhase: McpFiberPhase
   /** Config-declared policy facts (reconnect budget, fail-fast, tool timeout); `null` = defaults. */
   configuredNote: string | null
-  /** Registered tools from `ctx.tools.getAll()` under `mcp__<server>__`. */
+  /** Registered tools from the tool registry under `mcp__<server>__`. */
   toolCount: number
   /** The model-visible tools; empty for a server with none registered. */
   tools: readonly McpToolView[]

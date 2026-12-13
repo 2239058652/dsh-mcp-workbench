@@ -33,16 +33,38 @@ export interface McpToolGroup {
   tools: readonly McpToolView[]
 }
 
-/** The schema face this module reads; the ToolRuntime snapshot satisfies it. */
+/** The schema face this module reads; both supported registry APIs satisfy it. */
 export interface ToolSchemaFace {
   /** Registered public tool name. */
   readonly name: string
   /** One-line model-facing description; may be absent on hostile or partial input. */
   readonly description?: string
-}/**
+}
+
+/** The read-only registry methods shipped across supported DSH versions. */
+interface ToolRegistryReadFace {
+  getAll?: () => readonly ToolSchemaFace[]
+  schemas?: () => readonly ToolSchemaFace[]
+}
+
+/**
+ * Read registered tool schemas across DSH registry API generations.
+ * DSH 0.2.x exposes `schemas()`; newer runtimes expose `getAll()`.
+ */
+export function toolSchemasOf(registry: unknown): readonly ToolSchemaFace[] {
+  if (typeof registry !== 'object' || registry === null) {
+    throw new TypeError('dsh-mcp-workbench: tool registry is unavailable')
+  }
+  const readFace = registry as ToolRegistryReadFace
+  if (typeof readFace.getAll === 'function') return readFace.getAll()
+  if (typeof readFace.schemas === 'function') return readFace.schemas()
+  throw new TypeError('dsh-mcp-workbench: tool registry exposes neither getAll() nor schemas()')
+}
+
+/**
  * Split one registered tool schema list into per-server groups.
  *
- * @param schemas - the `ctx.tools.getAll()` snapshot (or any subset).
+ * @param schemas - the tool registry snapshot (or any subset).
  * @param configuredNames - server namespaces from the loader's mcp-client rows.
  * @returns one group per configured namespace (even with zero tools) plus one
  *   group per unmatched `mcp__` namespace, sorted by server name.
@@ -93,7 +115,7 @@ function leftoverSegment(name: string): string {
 /**
  * Count the tools registered under one configured server namespace.
  *
- * @param schemas - the `ctx.tools.getAll()` snapshot.
+ * @param schemas - the tool registry snapshot.
  * @param serverName - the configured namespace.
  * @returns the number of matching registrations.
  */

@@ -20,6 +20,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
+import { toolSchemasOf } from './grouping.ts'
 
 /** Prefix the official client gives every bridged tool. */
 const MCP_TOOL_PREFIX = 'mcp__'
@@ -149,7 +150,7 @@ export function installToolMask(
    */
   const currentDeny = (): readonly string[] => {
     // One registry read per sweep, not one per agent.
-    const known = new Set(ctx.tools.getAll().map(tool => tool.name))
+    const known = new Set(toolSchemasOf(ctx.tools).map(tool => tool.name))
     return hidden.filter(name => known.has(name))
   }
 
