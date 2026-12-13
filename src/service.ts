@@ -8,7 +8,7 @@
  *
  * Data sources, all read-only:
  * - `ctx.loader` — mcp-client rows (raw config, effective disabled, fiber phase).
- * - `ctx.tools.schemas()` / `ctx.tools.execute()` — registered `mcp__*` tools
+ * - `ctx.tools.getAll()` / `ctx.tools.execute()` — registered `mcp__*` tools
  *   and the official execution pipeline (permission + approval + guards).
  * - the shipped upstream `mcp/status` seam — observed via {@link observe}.
  * - `ctx.jobs` — unowned `mcp-probe` background jobs (panel-only results),
@@ -329,7 +329,7 @@ private readonly trialCaller = createTrialCaller()
         config: entry.options.config,
       })
     }
-    const schemas = this.ctx.tools.schemas()
+    const schemas = this.ctx.tools.getAll()
     const configuredNames = rows.map(row => serverNameOf(row.config, `entry:${row.entryId}`))
     const groups = groupMcpTools(schemas, configuredNames)
     // Mark the tools this plugin hides from the model. The mask itself is
@@ -528,7 +528,7 @@ private readonly trialCaller = createTrialCaller()
     // Live agents first: a model call admitted after this point already reads
     // the narrowed schema set. New agents pick it up in disable.ts.
     const hiddenNames = hiddenToolNames(next)
-    const known = new Set(this.ctx.tools.schemas().map(schema => schema.name))
+    const known = new Set(this.ctx.tools.getAll().map(tool => tool.name))
     for (const agent of this.agents().list()) restrictAgentTools(agent.ctx, hiddenNames, known)
     const total = Object.values(next).reduce((sum, names) => sum + names.length, 0)
     return {

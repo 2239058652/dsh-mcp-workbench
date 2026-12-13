@@ -148,9 +148,8 @@ export function installToolMask(
    * @returns the hidden names that are registered right now.
    */
   const currentDeny = (): readonly string[] => {
-    // One registry read per sweep, not one per agent: this walks every tool
-    // schema and deep-copies it, so it is by far the expensive part.
-    const known = new Set(ctx.tools.schemas().map(schema => schema.name))
+    // One registry read per sweep, not one per agent.
+    const known = new Set(ctx.tools.getAll().map(tool => tool.name))
     return hidden.filter(name => known.has(name))
   }
 
