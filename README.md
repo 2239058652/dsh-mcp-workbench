@@ -50,7 +50,7 @@ dsh plugin --profile <name> add github:2239058652/dsh-mcp-workbench
 
 | 维度 | 状态 |
 |---|---|
-| 宿主 | DeepSeek Harness `dsh-v0.2.1-rc.2`（2026-10-18 验证）：`engines.dsh >=0.2.1-0 <0.3.0`；P0 兼容路径已有回归测试。 |
+| 宿主 | DeepSeek Harness `dsh-v0.2.1-rc.2`（2026-10-18 验证）；0.8.7 起 `engines.dsh` 追加 `>=0.3.0-rc.1 <0.4.0-0`，覆盖 0.3.x（含 0.3.0-rc.2）。P0 兼容路径已有回归测试。 |
 | Node | `^22.19.0 \|\| >=24.0.0` |
 | 平台 | Web GUI（双面：Host + 浏览器） |
 | 模型 | 任意（面板只读；仅 `/mcp` 输出对模型可见） |
