@@ -2,9 +2,9 @@
 
 # dsh-mcp-workbench
 
-**官方 DeepSeek Harness MCP client 的 MCP 管理控制台 —— 在左侧栏的 MCP 页面里增删改 MCP 服务器、试用工具调用，配以诚实的连接状态、健康诊断与安全可逆的 profile 写入。**
+**由插件自有配置管理 MCP 服务器，并通过 DSH 官方 MCP client 连接、同步工具和真正删除连接。**
 
-*官方 client = 桥接，本插件 = 控制台：经 `mcp/status` seam 读取状态，只写入只追加、走审批的 profile patch。*
+*插件持有服务器清单；官方 client 仍负责传输、重连与工具注册。配置存于 `$DSH_HOME/mcp-workbench/servers.json`，密钥存 DSH credentials。*
 
 > **这是个人 fork。** 基于 [PerryLink/dsh-mcp-panel](https://github.com/PerryLink/dsh-mcp-panel) 修改，仅供本人使用；上游的作者与维护归 PerryLink，本仓库与其无隶属关系，也不提供官方支持。
 
@@ -35,9 +35,9 @@ dsh plugin --profile <name> add github:2239058652/dsh-mcp-workbench
 
 ## What is dsh-mcp-workbench?
 
-官方 DeepSeek Harness MCP client 的 MCP 管理控制台 —— 在左侧栏的 MCP 页面里增删改 MCP 服务器、试用工具调用，配以诚实的连接状态、健康诊断与安全可逆的 profile 写入。
+由插件自有配置管理 MCP 服务器，并通过 DSH 官方 MCP client 连接、同步工具和真正删除连接。
 
-官方 client = 桥接，本插件 = 控制台：经 `mcp/status` seam 读取状态，只写入只追加、走审批的 profile patch。
+插件存储并管理 MCP 配置；`McpClientHost` 负责实际连接和工具生命周期。当前 profile 的旧 `dsh-mcp-client` 行已迁入 workbench；后续旧 profile 行需要先由用户通过 profile 配置方式移除，再在 workbench 中添加，面板不再提供迁移操作。
 
 ![dsh-mcp-workbench 工作流图：安装 → 打开面板 → 操作。](docs/assets/dsh-mcp-workbench-flow.svg)
 
@@ -50,27 +50,28 @@ dsh plugin --profile <name> add github:2239058652/dsh-mcp-workbench
 
 | 维度 | 状态 |
 |---|---|
-| 宿主 | DeepSeek Harness `dsh-v0.2.1-rc.2`（2026-10-18 验证）；0.8.7 起 `engines.dsh` 追加 `>=0.3.0-rc.1 <0.4.0-0`，覆盖 0.3.x（含 0.3.0-rc.2）。P0 兼容路径已有回归测试。 |
+| 宿主 | DSH `0.3.0-rc.1` 至 `0.3.x`；需要启用官方 `@deepseek-ai/dsh-mcp-manager`，由其提供唯一 `mcpClientHost`。 |
 | Node | `^22.19.0 \|\| >=24.0.0` |
 | 平台 | Web GUI（双面：Host + 浏览器） |
 | 模型 | 任意（面板只读；仅 `/mcp` 输出对模型可见） |
 
 ## What you get
 
-`dsh-mcp-workbench` 是官方 MCP client 之上的体验层：只读运行时视图加上安全可逆的 profile 写入。
+`dsh-mcp-workbench` 是 MCP 管理器：服务器配置属于插件自己的 JSON 数据，连接与工具注册委托给 DSH 官方 MCP Host。
 
 - **`/mcp` 命令** —— 每 server 一行：transport、目标、工具数、连接状态（来自上游 seam；未观测时如实显示 `unknown`）、最近错误、重连计数——模型可读、会话日志可重建、五种输出语言。
 - **`/mcp <server> tools`** —— 模型可见的 `mcp__*` 工具名与描述。
 - **`/mcp <server> health`** —— 派生自愈建议（ENOENT → 依赖缺失、ECONNREFUSED、超时、401/403/404、DNS、限流、重连耗尽…）；退出码 / stderr 尾部如实标注*待官方支持*。
 - **`/mcp <server> call <tool> [json]`** —— 经**官方工具管线**（`ctx.tools.execute()`）试用调用；pre-execute 权限策略、审批、guard、post-execute 全部生效。
 - **左侧栏 → MCP 页** —— 服务器列表与弹窗（详情、工具试用、资源浏览、诊断）、server CRUD、刷新与重连、探测。
-- **Server CRUD** —— 增删改表单 → 添加用 `insert`，编辑/删除用 id 定向覆盖（`- id:` + `name:` + `disabled:`/`config:`）→ 剪贴板复制或审批写入，自动备份，并在报成功前对照 loader 复验。
+- **Server CRUD** —— 新增/编辑保存到 `$DSH_HOME/mcp-workbench/servers.json` 并通过官方 `McpClientHost` 挂载；删除会关闭连接、注销工具并从文件移除。
+- **服务器管理** —— 列表上直接编辑、启用/停用和删除。删除会断开连接并从插件存储移除；停用会持久保存状态并注销连接工具。
 - **Resources 浏览** —— 经官方 `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource` 工具只读列出资源、模板与 URI 读取（由上游 `@deepseek-ai/dsh-mcp-resources` 服务桥接）；结果只显示在本页、绝不进入模型上下文。
 - **工具试用** —— 在服务器弹窗里对任意 `mcp__*` 工具就地填参、调用、看结果；按 `trialMaxResultChars` 截断；仅面板可见、永不进入模型上下文。
 
-## Architecture: official client = bridge, this plugin = console
+## Architecture: plugin owns config, DSH owns connections
 
-[`@deepseek-ai/dsh-mcp-client`](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/mcp/mcp-client) 是**唯一的桥接层**：每个 MCP server 一个插件实例，以手写 `cordis.yml` 行的形式配置，负责连接传输、同步工具并注册 `mcp__<server>__<tool>` 工具名。本插件从不取代它——而是构建其上的**体验层**：
+[`@deepseek-ai/dsh-mcp-client`](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/mcp/mcp-client) 仍是唯一传输实现。workbench 依赖官方 `@deepseek-ai/dsh-mcp-manager` 并复用它创建的唯一 `McpClientHost`，挂载自有持久化配置；Host 连接服务器、同步工具并注册 `mcp__<server>__<tool>`。密钥放在 DSH credentials，配置文件仅保存 credential 引用。未启用官方 manager 的 profile 中，本插件不会激活。
 
 ```text
                     ┌────────────────────────────────────────────┐
@@ -95,21 +96,21 @@ dsh plugin --profile <name> add github:2239058652/dsh-mcp-workbench
                                 └───────────────────────────┘    │
 ```
 
-控制台通过官方 client 已落地的 `mcp/status` 可观测 seam（事件 + `mcpStatus` 查询服务）、工具注册表与 loader **读取**事实；**写入**只发生在 profile 的 patch 层——只追加、走审批、自动备份。传输、OAuth 与协议完全不动。
+workbench 通过官方 Host 管理连接和读取状态。服务器 CRUD 与启停都由插件自有存储负责；插件不会写入或删除 profile 配置文件。
 
 ## Console vs. hand-written cordis.yml
 
 | | 手写 cordis.yml | dsh-mcp-workbench 控制台 |
 |---|---|---|
-| 添加服务器 | 改 YAML，注意缩进与引号 | 表单 → patch 片段 → **一键复制**或**写入**（审批 + 自动备份） |
-| 修改服务器 | 改 YAML，重启/热重载 | 表单预填当前行；未改动的密钥在 host 侧保留原值 |
-| 删除服务器 | 删掉该行 | 追加 `- id:` + `disabled: true` 覆盖操作（patch 词汇表没有 remove）——可随时重新启用 |
+| 添加服务器 | 改 YAML，注意缩进与引号 | 表单写入插件 JSON store，再由官方 Host 挂载 |
+| 修改服务器 | 改 YAML，重启/热重载 | 先关闭旧实例，再替换记录并挂载新配置 |
+| 删除服务器 | 删掉该行 | 删除插件记录并关闭连接、注销工具 |
 | 查看状态 | 翻日志 | 徽章 + 重连次数 + 最近错误，来自 `mcp/status` seam 实时数据 |
 | 试用工具 | 让模型调用 | 弹窗内试用 → 官方 `ctx.tools.execute()` 管线（权限与审批全程生效） |
 | 排查故障 | grep 日志 | `/mcp <server> health` 派生自愈建议 |
-| 误操作 | 手动回滚 | 每次写入只追加、留时间戳备份 |
+| 启停服务器 | 修改配置并重启 | 列表直接启用/停用，状态保存在插件数据文件 |
 
-控制台的输出就是 `cordis.patch.yml` 的词汇表——你手写的那几行，由它生成、预览并安全落地。
+托管服务器配置位于 `$DSH_HOME/mcp-workbench/servers.json`；密钥由 DSH credentials 管理，官方 Host 负责连接行为。
 
 ## Quick start
 
@@ -220,13 +221,13 @@ MCP **prompt 模板**与**资源订阅**仍待上游；能力一览中 Prompts �
 ## Permissions & data
 
 - **权限**：`dshWorkshop` manifest 声明 `network:outbound` 与 `native-code:none`。
-- **数据**：面板只读；只写入只追加的 `cordis.patch.yml` 片段（走审批、先备份）。URL 查询凭据、userinfo 密码、header 值、Bearer token、JWT 在渲染前一律打码；配置的 `headers` 从不进入任何快照，env/header 的**值**绝不出 Host（编辑器只见 key）。
+- **数据**：托管服务器配置写入插件自己的 `$DSH_HOME/mcp-workbench/servers.json`；header/env 明文值写入 DSH credentials，配置文件只留引用。URL 中的 userinfo 或敏感 query 凭据会被拒绝，需改用请求头。面板只展示 header/env 的键，不显示值。
 
 ## Security boundaries
 
 - **桥接层仍是桥接层。** 不改传输、OAuth、协议；每个 server 一行 mcp-client，与你手写完全一致。
 - **不伪造状态。** 无上游观测时连接字段显示 `unknown` / `—` 并标注 `statusSource: 'derived'`；退出码与 stderr 尾部绝不臆造。
-- **写入只追加、走审批、先备份。** 控制台从不改写 `cordis.patch.yml`：只追加生成的操作，保留最新 `backupCount` 份备份，并在报成功前对照 loader 重放后的状态复验（被跳过的补丁绝不显示为成功）。
+- **列表操作**：服务器列表提供编辑、启用/停用、删除；详情弹窗只控制工具是否对模型可见。面板不会修改 profile 配置文件。
 - **零提示词注入。** 本插件不注册任何提示词段落；对模型可见的文本只有两个工具/命令描述。
 
 ## Known limitations

@@ -36,6 +36,9 @@ export interface McpPanelTabInjected {
   reloadServer: (serverName: string) => Promise<ReloadResult>
   /** Hide or show one tool to the model (persists this plugin's config). */
   setToolHidden: (serverName: string, toolName: string, hidden: boolean) => Promise<ToolVisibilityResult>
+  saveManaged: (serverJson: string, existingId?: string) => Promise<{ id: string; serverName: string }>
+  removeManaged: (id: string) => Promise<boolean>
+  setManagedEnabled: (id: string, enabled: boolean) => Promise<boolean>
 }
 
 /** Full component props assembled by the slot renderer (this is a `main` panel). */
@@ -48,23 +51,6 @@ type ViewState =
   | { readonly status: 'error'; readonly message: string }
   | { readonly status: 'ready'; readonly snapshot: McpPanelSnapshot }
 
-/** One resources-browse outcome per server. */
-type ResourceBrowseState =
-  | { readonly kind: 'loading' }
-  | { readonly kind: 'error'; readonly message: string }
-  | { readonly kind: 'done'; readonly result: McpTrialResultWire }
-
-/** Inline trial state for one (server, tool) pair. */
-interface TrialState {
-  readonly args: string
-  readonly running: boolean
-  readonly result: McpTrialResultWire | null
-  readonly error: string | null
-}
-
-/** Initial inline-trial state: an empty JSON object, ready to run. */
-const EMPTY_TRIAL: TrialState = { args: '{}', running: false, result: null, error: null }
-
 /** Stable per-(server, tool) key for the trial map. */
 function trialKey(serverName: string, toolName: string): string {
   return `${serverName}\u0000${toolName}`
@@ -73,45 +59,6 @@ function trialKey(serverName: string, toolName: string): string {
 /** Message text of an arbitrary thrown value. */
 function messageOf(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure)
-}
-
-/** Pretty-print one result JSON; unparseable (truncated) text renders raw. */
-function prettyResultJson(json: string): string {
-  try {
-    return JSON.stringify(JSON.parse(json), null, 2)
-  } catch {
-    return json
-  }
-}
-
-/**
- * Read the `uri` entries out of a resource listing result. The shared tools
- * return MCP's own JSON, so this walks any nesting and collects objects that
- * carry a string `uri`; anything unexpected yields an empty list.
- */
-function resourceEntries(result: McpTrialResultWire): readonly { uri: string; label: string }[] {
-  const found: { uri: string; label: string }[] = []
-  const visit = (value: unknown, depth: number): void => {
-    if (depth > 6 || value === null || typeof value !== 'object') return
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item, depth + 1)
-      return
-    }
-    const record = value as Record<string, unknown>
-    const uri = record['uri']
-    if (typeof uri === 'string') {
-      const name = typeof record['name'] === 'string' ? record['name'] : ''
-      found.push({ uri, label: name === '' ? uri : `${name} — ${uri}` })
-      return
-    }
-    for (const nested of Object.values(record)) visit(nested, depth + 1)
-  }
-  try {
-    visit(JSON.parse(result.resultJson) as unknown, 0)
-  } catch {
-    return []
-  }
-  return found
 }
 
 /** Localized label for one server badge code. */
@@ -147,22 +94,15 @@ function formatProbeTime(view: McpProbeView): string {
   return view.finishedAt === null ? start : `${start}–${format(view.finishedAt)}`
 }
 
-/** Localized text for one diagnostic code (fallback: the wire's English text). */
-function diagnosticText(code: string, text: string, t: McpPanelTabProps['t']): string {
-  const key = `diag_${code}` as const
-  const candidate = (t as unknown as (key: string) => string)(key)
-  return candidate === key ? text : candidate
-}
-
 /** Render the MCP management console page. */
-export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool, reloadServer, setToolHidden, t }: McpPanelTabProps): ReactNode {
+export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveManaged, removeManaged, setManagedEnabled, t }: McpPanelTabProps): ReactNode {
   const [request, setRequest] = useState(0)
   const [probeError, setProbeError] = useState<string | null>(null)
-  const [reloadState, setReloadState] = useState<{ server: string; busy: boolean; error: string | null; note: string | null } | null>(null)
   /** Per-tool busy flags while a visibility change is in flight. */
   const [hiddenBusy, setHiddenBusy] = useState<Record<string, boolean>>({})
   /** Last visibility-change failure, shown above the tool list. */
   const [hiddenError, setHiddenError] = useState<string | null>(null)
+  const [managedBusy, setManagedBusy] = useState<Record<string, boolean>>({})
   /** Header refresh phase: idle, probing, or restarting the dead rows. */
   const [refreshPhase, setRefreshPhase] = useState<'idle' | 'probing' | 'restarting'>('idle')
   /** Auxiliary dialog: the probe log or the capabilities sheet. */
@@ -173,16 +113,9 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
   const [selected, setSelected] = useState<string | null>(null)
   // CRUD editor state: null = closed; { view: null } = add mode.
   const [editor, setEditor] = useState<{ readonly entryId: string; readonly view: McpServerView['config'] } | { readonly entryId: ''; readonly view: null } | null>(null)
-  // Armed removal (a disable-patch write) per server namespace.
+  // Armed permanent deletion per managed server namespace.
   const [removeArm, setRemoveArm] = useState<string | null>(null)
-  const [removeError, setRemoveError] = useState<string | null>(null)
-  // Resources browser state: per-server URI input + last browse outcome.
-  const [resourceUri, setResourceUri] = useState<Record<string, string>>({})
-  const [resourceState, setResourceState] = useState<Record<string, ResourceBrowseState>>({})
-  // Inline tool trial: argument text and last outcome per (server, tool).
-  const [trials, setTrials] = useState<Record<string, TrialState>>({})
-  // Which tool's trial box is open on each server dialog (one at a time).
-  const [openTrial, setOpenTrial] = useState<Record<string, string>>({})
+  const [managedError, setManagedError] = useState<Record<string, string>>({})
 
   const reload = (): void => {
     setRequest(value => value + 1)
@@ -266,6 +199,9 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
   }
   const livenessByServer = new Map<string, 'reachable' | 'unreachable'>()
   for (const row of model?.servers ?? []) {
+    // Disabled rows are intentionally excluded from reachability totals: a
+    // probe made before shutdown is not evidence that a stopped server is up.
+    if (!row.view.enabled) continue
     const activeProbe = probeByServer.get(row.view.serverName)
     if (activeProbe !== undefined) {
       livenessByServer.set(row.view.serverName, activeProbe.status === 'completed' ? 'reachable' : 'unreachable')
@@ -301,67 +237,9 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
     return () => { clearInterval(timer) }
   }, [probeRunning])
 
-  /** Browse one server's resources through the OFFICIAL shared tools. */
-  const runResource = (serverName: string, toolName: string, argsJson: string): void => {
-    setResourceState(current => ({ ...current, [serverName]: { kind: 'loading' } }))
-    void Promise.resolve().then(() => callTool(JSON.stringify({ serverName, toolName, argsJson }))).then(
-      (outcome) => { setResourceState(current => ({ ...current, [serverName]: { kind: 'done', result: outcome } })) },
-      (failure: unknown) => {
-        setResourceState(current => ({ ...current, [serverName]: { kind: 'error', message: messageOf(failure) } }))
-      },
-    )
-  }
-
-  /** Patch one (server, tool)'s trial state. */
-  const patchTrial = (key: string, patch: Partial<TrialState>): void => {
-    setTrials((current) => {
-      const previous = current[key] ?? EMPTY_TRIAL
-      return { ...current, [key]: { ...previous, ...patch } }
-    })
-  }
-
-  /** Run one tool through the official pipeline, inline. */
-  const runTrial = (serverName: string, toolName: string): void => {
-    const key = trialKey(serverName, toolName)
-    const argsText = (trials[key] ?? EMPTY_TRIAL).args
-    const trimmed = argsText.trim() === '' ? '{}' : argsText
-    try {
-      JSON.parse(trimmed)
-    } catch {
-      patchTrial(key, { error: t('trialArgsInvalid'), result: null })
-      return
-    }
-    patchTrial(key, { running: true, error: null, result: null })
-    void Promise.resolve().then(() => callTool(JSON.stringify({ serverName, toolName, argsJson: trimmed }))).then(
-      (outcome) => { patchTrial(key, { running: false, result: outcome }) },
-      (failure: unknown) => { patchTrial(key, { running: false, error: messageOf(failure) }) },
-    )
-  }
-
   const retry = (): void => {
     setState({ status: 'loading' })
     reload()
-  }
-
-  /** Restart one row: dispose its fiber, start it again, then refresh twice. */
-  const doReload = (serverName: string): void => {
-    setReloadState({ server: serverName, busy: true, error: null, note: null })
-    void Promise.resolve().then(() => reloadServer(serverName)).then(
-      () => {
-        setReloadState({ server: serverName, busy: false, error: null, note: t('reloadDone') })
-        reload()
-        // Tools re-register after the new handshake; one delayed refresh catches them.
-        setTimeout(() => { reload() }, 1500)
-      },
-      (failure: unknown) => {
-        setReloadState({
-          server: serverName,
-          busy: false,
-          error: t('reloadFailed').replace('{message}', messageOf(failure)),
-          note: null,
-        })
-      },
-    )
   }
 
   /** Hide or show one tool: persist the filter, then re-read so the row updates. */
@@ -455,308 +333,90 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
       })
   }
 
-  const trialEnabled = state.status === 'ready' ? state.snapshot.trial.enabled : false
   const selectedRow = selected === null || model === undefined
     ? undefined
     : model.servers.find(row => row.view.serverName === selected)
-  const selectedBrowse = selected === null ? undefined : resourceState[selected]
 
-  /** Detail dialog body for one server row. */
+  /** The detail dialog is intentionally limited to per-tool visibility. */
   const detailBody = (row: PresentedServerRow): ReactNode => {
     const serverName = row.view.serverName
     const toolQuery = toolQueries[serverName] ?? ''
-    const openTool = openTrial[serverName]
-    const rowProbeRunning = model !== undefined && model.probes.some(
-      probeRow => probeRow.view.status === 'running' && probeRow.view.serverName === serverName,
-    )
-    /** Latest liveness fact for this server (manual probe or passive probe). */
-    const stale = livenessByServer.get(serverName) === 'unreachable'
     const visibleTools = row.view.tools.filter(tool => toolQuery.trim() === ''
       || tool.name.toLocaleLowerCase().includes(toolQuery.trim().toLocaleLowerCase())
       || tool.description.toLocaleLowerCase().includes(toolQuery.trim().toLocaleLowerCase()))
     return (
-      <div className="dmcp-detail">
-        <p className="dmcp-detail-target">
-          <span className="dmcp-chip">{row.view.transport === 'unknown' ? '—' : row.view.transport}</span>
-          <code>{row.view.target}</code>
-          {stale ? <Badge tone="error" label={t('probeUnreachable')} /> : null}
-        </p>
-        {row.view.diagnostics.length > 0 ? (
-          <div className="dmcp-health">
-            <p className="dmcp-health-title">{t('healthSuggestions')}</p>
-            <ul className="dmcp-health-list">
-              {row.view.diagnostics.map(diagnostic => (
-                <li key={diagnostic.code}>{diagnosticText(diagnostic.code, diagnostic.text, t)}</li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-
-        <section className="dmcp-section">
-          <h4 className="dmcp-section-title">
-            {t('tools')} · {row.view.tools.length}
-            {stale ? <span className="dmcp-warn-text"> （{t('staleTools').replace('{n}', String(row.view.tools.length))}）</span> : null}
-          </h4>
-          {hiddenError !== null ? <p className="dmcp-error-text">{hiddenError}</p> : null}
-          {row.view.tools.length === 0 ? <p className="dmcp-status">{t('noTools')}</p> : (
-            <>
-              {row.view.tools.length > 6 ? (
-                <input
-                  type="search"
-                  className="dmcp-tool-filter"
-                  value={toolQuery}
-                  placeholder={t('filterTools')}
-                  aria-label={t('filterTools')}
-                  onChange={(event) => {
-                    // Read the value now: React clears currentTarget before the
-                    // state updater runs, so reading it inside the callback throws.
-                    const value = event.currentTarget.value
-                    setToolQueries(current => ({ ...current, [serverName]: value }))
-                  }}
-                />
-              ) : null}
-              <ul className="dmcp-tools">
-                {visibleTools.map((tool) => {
-                  const key = trialKey(serverName, tool.name)
-                  const trialState = trials[key] ?? EMPTY_TRIAL
-                  const isOpen = openTool === tool.name
-                  return (
-                    <li key={tool.name} className="dmcp-tool" data-open={isOpen ? 'true' : undefined} data-hidden={tool.hidden ? 'true' : undefined}>
-                      <div className="dmcp-tool-row">
-                        <code className="dmcp-tool-name">{tool.name}</code>
-                        <label className="dmcp-tool-toggle" title={t('toolVisibleHint')}>
-                          <input
-                            type="checkbox"
-                            checked={!tool.hidden}
-                            disabled={hiddenBusy[key] === true}
-                            onChange={(event) => {
-                              doToggleHidden(serverName, tool.name, !event.currentTarget.checked)
-                            }}
-                          />
-                          <span>{tool.hidden ? t('toolHidden') : t('toolVisible')}</span>
-                        </label>
-                        {trialEnabled ? (
-                          <button
-                            type="button"
-                            className="dmcp-action dmcp-tool-try"
-                            disabled={stale}
-                            title={stale ? t('staleTools').replace('{n}', String(row.view.tools.length)) : undefined}
-                            onClick={() => {
-                              setOpenTrial(current => ({ ...current, [serverName]: isOpen ? '' : tool.name }))
-                            }}
-                          >
-                            {isOpen ? t('tryClose') : t('tryTool')}
-                          </button>
-                        ) : null}
-                      </div>
-                      {tool.description !== '' ? <span className="dmcp-tool-description" title={tool.description}>{tool.description}</span> : null}
-                      {isOpen ? (
-                        <div className="dmcp-try">
-                          <label className="dmcp-field">
-                            <span>{t('trialArgs')}</span>
-                            <textarea
-                              rows={4}
-                              spellCheck={false}
-                              value={trialState.args}
-                              onChange={(event) => { patchTrial(key, { args: event.currentTarget.value }) }}
-                            />
-                          </label>
-                          <div className="dmcp-editor-actions">
-                            <button
-                              type="button"
-                              className="dmcp-action dmcp-primary"
-                              disabled={trialState.running}
-                              onClick={() => { runTrial(serverName, tool.name) }}
-                            >
-                              {trialState.running ? t('trialRunning') : t('trialRun')}
-                            </button>
-                          </div>
-                          {trialState.error !== null ? <p className="dmcp-error-text" role="alert">{trialState.error}</p> : null}
-                          {trialState.result !== null ? (
-                            <div className="dmcp-trial-result">
-                              <p className="dmcp-trial-meta">
-                                <Badge tone={trialState.result.isError ? 'error' : 'ok'} label={trialState.result.isError ? 'error' : 'ok'} />
-                                <span>{t('trialDuration').replace('{ms}', String(trialState.result.durationMs))}</span>
-                                {trialState.result.truncated ? <span className="dmcp-warn-text">{t('trialTruncated')}</span> : null}
-                              </p>
-                              <pre className="dmcp-fragment dmcp-trial-json">{prettyResultJson(trialState.result.resultJson)}</pre>
-                            </div>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </li>
-                  )
-                })}
-              </ul>
-            </>
-          )}
-          <p className="dmcp-hint">{t('trialHint')}</p>
-        </section>
-
-        {model !== undefined && model.capabilities.resources.available && row.view.entryId !== '' ? (
-          <details className="dmcp-subsection">
-            <summary>{t('resources')}</summary>
-            <div className="dmcp-resources">
-              <div className="dmcp-editor-actions">
-                <button type="button" className="dmcp-action" onClick={() => { runResource(serverName, 'list_mcp_resources', '{}') }}>
-                  {t('resourceList')}
-                </button>
-                <button type="button" className="dmcp-action" onClick={() => { runResource(serverName, 'list_mcp_resource_templates', '{}') }}>
-                  {t('resourceTemplates')}
-                </button>
-              </div>
-              <div className="dmcp-editor-actions">
-                <input
-                  type="text"
-                  className="dmcp-resource-uri"
-                  value={resourceUri[serverName] ?? ''}
-                  placeholder={t('resourceUri')}
-                  aria-label={t('resourceUri')}
-                  onChange={(event) => {
-                    const value = event.currentTarget.value
-                    setResourceUri(current => ({ ...current, [serverName]: value }))
-                  }}
-                />
-                <button
-                  type="button"
-                  className="dmcp-action"
-                  disabled={(resourceUri[serverName] ?? '').trim() === ''}
-                  onClick={() => {
-                    runResource(serverName, 'read_mcp_resource', JSON.stringify({ uri: (resourceUri[serverName] ?? '').trim() }))
-                  }}
-                >
-                  {t('resourceRead')}
-                </button>
-              </div>
-              {selectedBrowse?.kind === 'loading' ? <p className="dmcp-status">{t('loading')}</p> : null}
-              {selectedBrowse?.kind === 'error' ? <p className="dmcp-error-text" role="alert">{selectedBrowse.message}</p> : null}
-              {selectedBrowse?.kind === 'done' ? (
-                <>
-                  {resourceEntries(selectedBrowse.result).length > 0 ? (
-                    <ul className="dmcp-resource-list">
-                      {resourceEntries(selectedBrowse.result).map(entry => (
-                        <li key={entry.uri}>
-                          <button
-                            type="button"
-                            className="dmcp-resource-entry"
-                            onClick={() => {
-                              setResourceUri(current => ({ ...current, [serverName]: entry.uri }))
-                              runResource(serverName, 'read_mcp_resource', JSON.stringify({ uri: entry.uri }))
-                            }}
-                          >
-                            {entry.label}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : <p className="dmcp-status">{t('resourceEmpty')}</p>}
-                  <pre className="dmcp-fragment dmcp-trial-json">{prettyResultJson(selectedBrowse.result.resultJson)}</pre>
-                </>
-              ) : null}
-              <p className="dmcp-hint">{t('resourceHint')}</p>
-            </div>
-          </details>
-        ) : null}
-
-        <details className="dmcp-subsection">
-          <summary>{t('advanced')}</summary>
-          <dl className="dmcp-details">
-            <div><dt>{t('status')}</dt><dd>{badgeLabel(row.badge, t)}</dd></div>
-            {row.hasAttemptBudget ? (
-              <div>
-                <dt>{t('attempt')}</dt>
-                <dd>{row.view.attempt < 0 ? t('none') : row.view.attempt}/{row.view.maxAttempts < 0 ? t('none') : row.view.maxAttempts}</dd>
-              </div>
-            ) : null}
-            <div><dt>{t('reconnects')}</dt><dd>{row.reconnects ?? t('none')}</dd></div>
-            <div><dt>{t('fiber')}</dt><dd>{row.view.fiberPhase ?? t('none')}</dd></div>
-            {row.view.configuredNote !== null ? <div><dt>{t('configured')}</dt><dd>{row.view.configuredNote}</dd></div> : null}
-            {row.ageSeconds !== null ? <div><dt>{t('lastEvent')}</dt><dd>{row.ageSeconds}s</dd></div> : null}
-            {row.view.delayMs !== null ? <div><dt>{t('retryIn')}</dt><dd>{row.view.delayMs} {t('ms')}</dd></div> : null}
-            {row.view.exitCode !== null ? <div><dt>{t('exitCode')}</dt><dd>{row.view.exitCode}</dd></div> : null}
-            {row.view.stderrTail !== null ? <div><dt>{t('stderrTail')}</dt><dd>{row.view.stderrTail}</dd></div> : null}
-          </dl>
-          {row.view.exitCode === null && row.view.stderrTail === null ? <p className="dmcp-hint">{t('healthPending')}</p> : null}
-        </details>
-
-        {removeArm === serverName && row.view.entryId !== '' ? (
-          <div className="dmcp-remove">
-            <p className="dmcp-status">{t('removeConfirm')}</p>
-            {removeError !== null ? <p className="dmcp-error-text" role="alert">{removeError}</p> : null}
-            <div className="dmcp-editor-actions">
-              <button
-                type="button"
-                className="dmcp-action dmcp-danger"
-                onClick={() => {
-                  setRemoveError(null)
-                  void Promise.resolve().then(() => writePatch(
-                    JSON.stringify({ kind: 'disable', entryId: row.view.entryId, serverName }),
-                    true,
-                  )).then(
-                    () => { setRemoveArm(null); reload() },
-                    (error: unknown) => { setRemoveError(messageOf(error)) },
-                  )
+      <section className="dmcp-section">
+        <h4 className="dmcp-section-title">{t('tools')} · {row.view.tools.length}</h4>
+        {hiddenError !== null ? <p className="dmcp-error-text" role="alert">{hiddenError}</p> : null}
+        {row.view.tools.length === 0 ? <p className="dmcp-status">{t('noTools')}</p> : (
+          <>
+            {row.view.tools.length > 6 ? (
+              <input
+                type="search"
+                className="dmcp-tool-filter"
+                value={toolQuery}
+                placeholder={t('filterTools')}
+                aria-label={t('filterTools')}
+                onChange={(event) => {
+                  const value = event.currentTarget.value
+                  setToolQueries(current => ({ ...current, [serverName]: value }))
                 }}
-              >
-                {t('confirmWrite')}
-              </button>
-              <button type="button" className="dmcp-action" onClick={() => { setRemoveArm(null) }}>{t('cancel')}</button>
-            </div>
-          </div>
-        ) : null}
-
-        <div className="dmcp-editor-actions">
-          {row.view.config !== null ? (
-            <button
-              type="button"
-              className="dmcp-action"
-              onClick={() => {
-                setSelected(null)
-                setEditor({ entryId: row.view.entryId, view: row.view.config })
-              }}
-            >
-              {t('editServer')}
-            </button>
-          ) : null}
-          {row.view.entryId !== '' ? (
-            <button
-              type="button"
-              className="dmcp-action"
-              disabled={reloadState?.server === serverName && reloadState.busy === true}
-              onClick={() => { doReload(serverName) }}
-            >
-              {reloadState?.server === serverName && reloadState.busy === true ? t('reloading') : t('reloadServer')}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="dmcp-action"
-            disabled={rowProbeRunning}
-            onClick={() => {
-              setProbeError(null)
-              void Promise.resolve().then(() => probe(serverName)).then(
-                () => { reload() },
-                (error: unknown) => { setProbeError(messageOf(error)) },
-              )
-            }}
-          >
-            {rowProbeRunning ? t('probeRunning') : t('probeNow')}
-          </button>
-          {row.view.config !== null ? (
-            <button
-              type="button"
-              className="dmcp-action dmcp-danger"
-              onClick={() => { setRemoveArm(serverName); setRemoveError(null) }}
-            >
-              {t('removeServer')}
-            </button>
-          ) : null}
-        </div>
-        {reloadState?.server === serverName && reloadState.note !== null ? <p className="dmcp-notice">{reloadState.note}</p> : null}
-        {reloadState?.server === serverName && reloadState.error !== null ? <p className="dmcp-error-text" role="alert">{reloadState.error}</p> : null}
-        {probeError !== null ? <p className="dmcp-error-text" role="alert">{t('probeFailedAction')}: {probeError}</p> : null}
-      </div>
+              />
+            ) : null}
+            <ul className="dmcp-tools">
+              {visibleTools.map(tool => {
+                const key = trialKey(serverName, tool.name)
+                return (
+                  <li key={tool.name} className="dmcp-tool" data-hidden={tool.hidden ? 'true' : undefined}>
+                    <div className="dmcp-tool-row">
+                      <code className="dmcp-tool-name">{tool.name}</code>
+                      <label className="dmcp-tool-toggle" title={t('toolVisibleHint')}>
+                        <input
+                          type="checkbox"
+                          checked={!tool.hidden}
+                          disabled={hiddenBusy[key] === true}
+                          onChange={event => { doToggleHidden(serverName, tool.name, !event.currentTarget.checked) }}
+                        />
+                        <span>{tool.hidden ? t('toolHidden') : t('toolVisible')}</span>
+                      </label>
+                    </div>
+                    {tool.description !== '' ? <span className="dmcp-tool-description" title={tool.description}>{tool.description}</span> : null}
+                  </li>
+                )
+              })}
+            </ul>
+          </>
+        )}
+      </section>
     )
+  }
+
+  const toggleManagedServer = (id: string, enabled: boolean): void => {
+    setManagedBusy(current => ({ ...current, [id]: true }))
+    setManagedError(current => ({ ...current, [id]: '' }))
+    void Promise.resolve().then(() => setManagedEnabled(id, enabled)).then(
+      () => { reload() },
+      (failure: unknown) => {
+        setManagedError(current => ({ ...current, [id]: messageOf(failure) }))
+        reload()
+      },
+    ).finally(() => { setManagedBusy(current => ({ ...current, [id]: false })) })
+  }
+
+  const deleteManagedServer = (id: string, serverName: string): void => {
+    setManagedBusy(current => ({ ...current, [id]: true }))
+    setManagedError(current => ({ ...current, [id]: '' }))
+    void Promise.resolve().then(() => removeManaged(id)).then(
+      () => {
+        if (selected === serverName) setSelected(null)
+        setRemoveArm(null)
+        reload()
+      },
+      (failure: unknown) => {
+        setManagedError(current => ({ ...current, [id]: messageOf(failure) }))
+        reload()
+      },
+    ).finally(() => { setManagedBusy(current => ({ ...current, [id]: false })) })
   }
 
   return (
@@ -795,6 +455,7 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
             {summaryText}
             {upstreamText !== null ? <span className="dmcp-summary-sub">{upstreamText}</span> : null}
           </p>
+          {probeError !== null ? <p className="dmcp-error-text" role="alert">{t('probeFailedAction')}: {probeError}</p> : null}
 
           {model.empty ? <p className="dmcp-status">{t('empty')}</p> : null}
 
@@ -802,7 +463,11 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
             {model.servers.map((row) => {
               // Newest settled probe for this row: the only liveness fact the
               // console can show (tools stay registered after a transport dies).
-              const liveness = livenessByServer.get(row.view.serverName)
+              // A probe verdict from before a server was disabled is stale: a
+              // stopped row must never show "reachable" beside "disabled".
+              const liveness = row.view.enabled ? livenessByServer.get(row.view.serverName) : undefined
+              const managedId = row.view.entryId.startsWith('managed:') ? row.view.entryId.slice('managed:'.length) : null
+              const operationBusy = managedId !== null && managedBusy[managedId] === true
               return (
               <li key={row.view.serverName} className="dmcp-row" data-mcp-server={row.view.serverName}>
                 <button
@@ -812,11 +477,11 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
                 >
                   <span
                     className="dmcp-card-status"
-                    data-tone={liveness === undefined
+                    data-tone={!row.view.enabled ? 'muted' : liveness === undefined
                       ? row.tone
                       : liveness === 'reachable' ? 'ok' : 'error'}
                     aria-hidden="true"
-                    title={liveness === undefined
+                    title={!row.view.enabled ? t('statusDisabled') : liveness === undefined
                       ? t('statusUnknownHint')
                       : liveness === 'reachable' ? t('statusReachable') : t('statusUnreachable')}
                   />
@@ -828,7 +493,9 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
                     </span>
                   </span>
                   <span className="dmcp-card-trailing">
-                    {liveness === undefined ? (
+                    {!row.view.enabled ? (
+                      <span className="dmcp-tool-count" data-empty={!row.hasTools ? 'true' : undefined}>{row.view.toolCount} {t('tools')}</span>
+                    ) : liveness === undefined ? (
                       <span className="dmcp-tool-count" data-empty={row.hasTools ? undefined : 'true'}>{row.view.toolCount} {t('tools')}</span>
                     ) : liveness === 'reachable' ? (
                       <>
@@ -847,6 +514,36 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
                   ? <p className="dmcp-card-hint">{t('noToolsHint')}</p>
                   : null}
                 {row.hasError ? <p className="dmcp-card-error" role="alert">{row.view.lastError}</p> : null}
+                {managedId !== null ? (
+                  <div className="dmcp-row-actions" aria-label={row.view.serverName}>
+                    <button
+                      type="button"
+                      className="dmcp-action"
+                      disabled={operationBusy || row.view.config === null}
+                      onClick={() => {
+                        if (row.view.config === null) return
+                        setSelected(null)
+                        setEditor({ entryId: managedId, view: row.view.config })
+                      }}
+                    >{t('editServer')}</button>
+                    <button
+                      type="button"
+                      className="dmcp-action"
+                      disabled={operationBusy}
+                      onClick={() => { toggleManagedServer(managedId, !row.view.enabled) }}
+                    >{row.view.enabled ? t('disableServer') : t('enableServer')}</button>
+                    <button
+                      type="button"
+                      className="dmcp-action dmcp-danger"
+                      disabled={operationBusy}
+                      onClick={() => {
+                        setRemoveArm(row.view.serverName)
+                        setManagedError(current => ({ ...current, [managedId]: '' }))
+                      }}
+                    >{t('removeServer')}</button>
+                    {managedError[managedId] !== undefined && managedError[managedId] !== '' ? <span className="dmcp-error-text" role="alert">{managedError[managedId]}</span> : null}
+                  </div>
+                ) : null}
               </li>
               )
             })}
@@ -907,6 +604,32 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
         </Modal>
       ) : null}
 
+      {removeArm !== null && model !== undefined ? (() => {
+        const row = model.servers.find(item => item.view.serverName === removeArm)
+        const id = row?.view.entryId.startsWith('managed:') ? row.view.entryId.slice('managed:'.length) : null
+        if (row === undefined || id === null) return null
+        return (
+          <Modal
+            title={t('confirmDeleteTitle')}
+            closeLabel={t('cancel')}
+            onClose={() => { if (managedBusy[id] !== true) setRemoveArm(null) }}
+            width={440}
+            footer={(
+              <div className="dmcp-editor-actions">
+                <button type="button" className="dmcp-action" disabled={managedBusy[id] === true} onClick={() => { setRemoveArm(null) }}>{t('cancel')}</button>
+                <button type="button" className="dmcp-action dmcp-danger" disabled={managedBusy[id] === true} onClick={() => { deleteManagedServer(id, row.view.serverName) }}>
+                  {managedBusy[id] === true ? t('saving') : t('confirmDelete')}
+                </button>
+              </div>
+            )}
+          >
+            <p className="dmcp-status">{t('removeConfirm')}</p>
+            <p className="dmcp-delete-target"><strong>{row.view.serverName}</strong></p>
+            {managedError[id] !== undefined && managedError[id] !== '' ? <p className="dmcp-error-text" role="alert">{managedError[id]}</p> : null}
+          </Modal>
+        )
+      })() : null}
+
       {editor !== null ? (
         <Modal
           title={editor.view === null ? t('editorTitleAdd') : t('editorTitleEdit').replace('{name}', editor.view.serverName)}
@@ -919,7 +642,7 @@ export function McpPanelTab({ status, probe, previewPatch, writePatch, callTool,
             view={editor.view}
             entryId={editor.entryId}
             writeEnabled={model?.writeEnabled ?? false}
-            actions={{ previewPatch, writePatch }}
+            actions={{ saveManaged }}
             onClose={() => { setEditor(null); reload() }}
             onWritten={() => { reload() }}
           />

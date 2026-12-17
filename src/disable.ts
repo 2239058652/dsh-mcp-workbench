@@ -121,8 +121,8 @@ export function toggleHidden(
 export function installToolMask(
   ctx: Context,
   hidden: readonly string[],
-): void {
-  if (hidden.length === 0) return
+): (hidden: readonly string[]) => void {
+  let activeHidden = [...hidden]
   /**
    * The restriction installed on each agent's scope, together with the deny
    * list it was built from.
@@ -151,7 +151,7 @@ export function installToolMask(
   const currentDeny = (): readonly string[] => {
     // One registry read per sweep, not one per agent.
     const known = new Set(toolSchemasOf(ctx.tools).map(tool => tool.name))
-    return hidden.filter(name => known.has(name))
+    return activeHidden.filter(name => known.has(name))
   }
 
   /**
@@ -236,9 +236,14 @@ export function installToolMask(
     } finally {
       applying = false
     }
+    return undefined
   })
   ctx.on('tools/change', scheduleApply)
   sweep()
+  return (next: readonly string[]): void => {
+    activeHidden = [...next]
+    scheduleApply()
+  }
 }
 
 /**

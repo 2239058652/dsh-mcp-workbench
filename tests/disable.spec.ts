@@ -296,6 +296,21 @@ describe('installToolMask', () => {
     expect(h.apply).toEqual([])
   })
 
+  it('removes an existing agent restriction when a hidden tool is shown again', async () => {
+    const h = maskHarness()
+    const update = installToolMask(h.ctx, [])
+    h.createAgent()
+    h.addTool('mcp__a__x')
+    await flush()
+    update(['mcp__a__x'])
+    await flush()
+    expect(h.liveRestrictions()).toBe(1)
+    expect(h.apply.at(-1)).toEqual({ deny: ['mcp__a__x'] })
+    update([])
+    await flush()
+    expect(h.liveRestrictions()).toBe(0)
+  })
+
   it('survives a session deletion that races the sweep', async () => {
     // Deleting a session disposes its agent. A sweep that reaches it would
     // call `restrict()` on a dead fiber, which throws INACTIVE_EFFECT and took

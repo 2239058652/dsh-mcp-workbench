@@ -76,6 +76,7 @@ export interface ProbeOutcome {
 
 /** One configured server's probe spec: an HTTP endpoint or a stdio launch. */
 export type ProbeTarget =
+  | { readonly kind: 'host'; readonly probe: (signal: AbortSignal) => Promise<ProbeOutcome> }
   | { readonly kind: 'http'; readonly url: string; readonly headers: Readonly<Record<string, string>> }
   | {
       readonly kind: 'stdio'
@@ -265,7 +266,9 @@ export function probeJob(target: ProbeTarget, timeoutMs: number): JobHooks {
   const controller = new AbortController()
   const timer = setTimeout(() => { controller.abort() }, timeoutMs)
   timer.unref?.()
-  const done: Promise<JobOutcome> = (target.kind === 'stdio'
+  const done: Promise<JobOutcome> = (target.kind === 'host'
+    ? target.probe(controller.signal)
+    : target.kind === 'stdio'
     ? probeStdio(target, timeoutMs, controller.signal)
     : probeEndpoint(target.url, target.headers, timeoutMs, controller.signal))
     .then(outcome => ({ ...outcome }))

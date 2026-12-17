@@ -8,6 +8,10 @@
  */
 
 import { Context } from '@deepseek-ai/cordis'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
@@ -15,6 +19,11 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
 import type { McpLoaderRow } from '../src/aggregate.ts'
 import type { McpPanelService } from '../src/service.ts'
+
+// Never let plugin lifecycle tests read or mutate the user's real DSH_HOME.
+const testDshHome = mkdtempSync(join(tmpdir(), 'dsh-mcp-workbench-tests-'))
+process.env.DSH_HOME = testDshHome
+afterAll(() => { rmSync(testDshHome, { recursive: true, force: true }) })
 
 /** Fake loader entry: the stable Entry face the service reads. */
 export interface FakeEntry {
@@ -125,6 +134,14 @@ function pipelineExecutor(ctx: Context): import('@deepseek-ai/dsh-tools').ToolEx
  */
 export async function mountHarness(entries: FakeEntry[] = [], config: Record<string, unknown> = {}, jobs?: unknown): Promise<Harness> {
   const ctx = new Context()
+  ctx.provide('mcpClientHost', {
+    validate: (config: Record<string, unknown>) => config,
+    mount: () => ({
+      ready: Promise.resolve({ current: () => ({ state: 'connected', toolCount: 0 }), onChange: () => () => undefined }),
+      dispose: async () => undefined,
+    }),
+    probe: async () => ({ ok: true, toolNames: [], durationMs: 1 }),
+  } as never)
   await ctx.plugin(SessionStore)
   const session = ctx.sessions.create(SessionId('harness-session'))
   ctx.provide('systemPrompt', { tools: () => () => undefined, section: () => () => undefined } as never)

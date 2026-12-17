@@ -20,7 +20,9 @@ import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRequire } from 'node:module'
-import { dirname, resolve } from 'node:path'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const configArgument = process.argv[2]
@@ -33,8 +35,20 @@ const configPath = resolve(configArgument)
 // Resolve bare package rows from this repository's dependency tree so the
 // composition works with config files written anywhere (e.g. a temp dir).
 const configRequire = createRequire(resolve(import.meta.dirname, '../package.json'))
+const testDshHome = mkdtempSync(join(tmpdir(), 'dsh-mcp-workbench-loader-home-'))
+process.env.DSH_HOME = testDshHome
 
 const ctx = new Context()
+// The workbench's composition contract requires the Host service provided by
+// dsh-mcp-manager; keep this headless loader fixture independent of network IO.
+ctx.provide('mcpClientHost', {
+  validate: (config) => config,
+  mount: () => ({
+    ready: Promise.resolve({ current: () => ({ state: 'connected', toolCount: 0 }), onChange: () => () => undefined }),
+    dispose: async () => undefined,
+  }),
+  probe: async () => ({ ok: true, toolNames: [], durationMs: 1 }),
+})
 /**
  * Error-severity log records, kept so a failed row's reason survives for the
  * assertion. `levels: { default: 0 }` is `LoggerLevel.ERROR`, so only error
@@ -117,6 +131,7 @@ try {
   process.exit(1)
 } finally {
   await ctx.fiber.dispose()
+  rmSync(testDshHome, { recursive: true, force: true })
 }
 
 /**

@@ -99,7 +99,8 @@ export function diagnoseServer(facts: McpHealthFacts): McpDiagnostic[] {
       }
     }
   }
-  if (facts.phase === 'exhausted' || (facts.attempt >= 0 && facts.maxAttempts > 0 && facts.attempt >= facts.maxAttempts)) {
+  if (facts.fiberPhase !== 'failed'
+    && (facts.phase === 'exhausted' || (facts.attempt >= 0 && facts.maxAttempts > 0 && facts.attempt >= facts.maxAttempts))) {
     suggestions.push({
       code: 'reconnect-exhausted',
       text: 'The reconnect budget is exhausted and the client has given up — fix the root cause, then reload the row (the web surface hot-reloads cordis.patch.yml edits) or restart.',
@@ -113,7 +114,7 @@ export function diagnoseServer(facts: McpHealthFacts): McpDiagnostic[] {
   if (facts.fiberPhase === 'failed') {
     suggestions.push({
       code: 'entry-failed',
-      text: 'The cordis row failed to mount — read the loader diagnostics, then fix the row and reload.',
+      text: 'The server entry failed to mount — inspect its configuration and runtime/loader diagnostics, then fix it and retry.',
     })
   }
   if (facts.probeState === 'unreachable') {

@@ -36,6 +36,9 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     reload: (serverName: string) => Promise<RemoteResult<ReloadResult>>
     /** Hide or show one tool to the model (persists this plugin's config). */
     setToolHidden: (serverName: string, toolName: string, hidden: boolean) => Promise<RemoteResult<ToolVisibilityResult>>
+    saveManaged: (serverJson: string, existingId?: string) => Promise<RemoteResult<{ id: string; serverName: string }>>
+    removeManaged: (id: string) => Promise<RemoteResult<boolean>>
+    setManagedEnabled: (id: string, enabled: boolean) => Promise<RemoteResult<boolean>>
   }
   interface TypertRemoteMap {
     'mcpWorkbench/status': () => Promise<RemoteResult<McpPanelSnapshot>>
@@ -45,6 +48,9 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'mcpWorkbench/callTool': (requestJson: string, sessionId?: string) => Promise<RemoteResult<McpTrialResultWire>>
     'mcpWorkbench/reload': (serverName: string) => Promise<RemoteResult<ReloadResult>>
     'mcpWorkbench/setToolHidden': (serverName: string, toolName: string, hidden: boolean) => Promise<RemoteResult<ToolVisibilityResult>>
+    'mcpWorkbench/saveManaged': (serverJson: string, existingId?: string) => Promise<RemoteResult<{ id: string; serverName: string }>>
+    'mcpWorkbench/removeManaged': (id: string) => Promise<RemoteResult<boolean>>
+    'mcpWorkbench/setManagedEnabled': (id: string, enabled: boolean) => Promise<RemoteResult<boolean>>
   }
   interface TypertRemoteNamespaceMap {
     mcpWorkbench: TypertRemoteNamespace$mcpWorkbench

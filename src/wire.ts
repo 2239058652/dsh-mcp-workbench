@@ -601,6 +601,42 @@ export const MCP_PANEL_SET_TOOL_HIDDEN_DESCRIPTOR = Object.freeze({
   sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
 } as const) satisfies InvocationDescriptor
 
+/** Persist a managed MCP config in the workbench store and mount via DSH host. */
+export const MCP_PANEL_SAVE_MANAGED_DESCRIPTOR = Object.freeze({
+  id: 'dsh-mcp-workbench#mcpWorkbench/saveManaged',
+  service: 'mcpWorkbench', namespace: 'mcpWorkbench', method: 'saveManaged',
+  invocation: Object.freeze({ kind: 'direct' }),
+  parameters: Object.freeze([
+    Object.freeze({ name: 'serverJson', wire: 'serverJson', source: 'json', codec: strictCodec('dsh-mcp-workbench/types#ManagedServerJson', z.string()) } satisfies InvocationDescriptor['parameters'][number]),
+    Object.freeze({ name: 'existingId', wire: 'existingId', source: 'json', codec: strictCodec('dsh-mcp-workbench/types#ManagedExistingId', z.string()), acceptsUndefined: true } satisfies InvocationDescriptor['parameters'][number]),
+  ]),
+  result: strictCodec('dsh-mcp-workbench/types#ManagedServerResult', z.object({ id: z.string(), serverName: z.string() })),
+  sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
+} as const) satisfies InvocationDescriptor
+
+/** Permanently remove a workbench-owned server and its live DSH instance. */
+export const MCP_PANEL_REMOVE_MANAGED_DESCRIPTOR = Object.freeze({
+  id: 'dsh-mcp-workbench#mcpWorkbench/removeManaged',
+  service: 'mcpWorkbench', namespace: 'mcpWorkbench', method: 'removeManaged',
+  invocation: Object.freeze({ kind: 'direct' }),
+  parameters: Object.freeze([Object.freeze({ name: 'id', wire: 'id', source: 'json', codec: strictCodec('dsh-mcp-workbench/types#ManagedServerId', z.string()) } satisfies InvocationDescriptor['parameters'][number])]),
+  result: strictCodec('dsh-mcp-workbench/types#ManagedServerRemoved', z.boolean()),
+  sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
+} as const) satisfies InvocationDescriptor
+
+/** Persistently enable or disable one workbench-owned MCP server. */
+export const MCP_PANEL_SET_MANAGED_ENABLED_DESCRIPTOR = Object.freeze({
+  id: 'dsh-mcp-workbench#mcpWorkbench/setManagedEnabled',
+  service: 'mcpWorkbench', namespace: 'mcpWorkbench', method: 'setManagedEnabled',
+  invocation: Object.freeze({ kind: 'direct' }),
+  parameters: Object.freeze([
+    Object.freeze({ name: 'id', wire: 'id', source: 'json', codec: strictCodec('dsh-mcp-workbench/types#ManagedServerId', z.string()) } satisfies InvocationDescriptor['parameters'][number]),
+    Object.freeze({ name: 'enabled', wire: 'enabled', source: 'json', codec: strictCodec('dsh-mcp-workbench/types#ManagedServerEnabled', z.boolean()) } satisfies InvocationDescriptor['parameters'][number]),
+  ]),
+  result: strictCodec('dsh-mcp-workbench/types#ManagedServerEnabledResult', z.boolean()),
+  sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
+} as const) satisfies InvocationDescriptor
+
 /**
  * The canonical invocation list both Typert faces register — the host
  * manifest and the client contribution share these exact descriptor objects,
@@ -614,4 +650,7 @@ export const MCP_PANEL_INVOCATIONS = Object.freeze([
   MCP_PANEL_CALLTOOL_DESCRIPTOR,
   MCP_PANEL_RELOAD_DESCRIPTOR,
   MCP_PANEL_SET_TOOL_HIDDEN_DESCRIPTOR,
+  MCP_PANEL_SAVE_MANAGED_DESCRIPTOR,
+  MCP_PANEL_REMOVE_MANAGED_DESCRIPTOR,
+  MCP_PANEL_SET_MANAGED_ENABLED_DESCRIPTOR,
 ])

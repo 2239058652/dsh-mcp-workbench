@@ -2,7 +2,7 @@
 
 import { useState, type ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { McpServerConfigView, PatchPreview, PatchWriteResult } from '../wire.ts'
+import type { McpServerConfigView } from '../wire.ts'
 import { isAbsoluteHttpUrl, normalizeUrl } from './url.ts'
 
 /** One editable key/value row of env or headers. */
@@ -15,8 +15,7 @@ interface MapRow {
 
 /** Editor callbacks supplied by the tab. */
 export interface ServerEditorActions {
-  previewPatch: (opJson: string) => Promise<PatchPreview>
-  writePatch: (opJson: string, confirmed: boolean) => Promise<PatchWriteResult>
+  saveManaged: (serverJson: string, existingId?: string) => Promise<{ id: string; serverName: string }>
 }
 
 /** Editor props: an existing row's sanitized view, or null for add mode. */
@@ -26,7 +25,7 @@ export interface ServerEditorProps {
   view: McpServerConfigView | null
   /** Existing entry id (edit mode only). */
   entryId: string
-  /** Whether profile writes are enabled (kill switch). */
+  /** Whether managed connections are available. */
   writeEnabled: boolean
   actions: ServerEditorActions
   onClose: () => void
@@ -44,13 +43,12 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
   const [args, setArgs] = useState((view?.args ?? []).join('\n'))
   const [cwd, setCwd] = useState(view?.cwd ?? '')
   const [url, setUrl] = useState(view?.url ?? '')
-  const [timeout, setTimeoutText] = useState(view?.toolCallTimeoutMs === null ? '' : String(view?.toolCallTimeoutMs))
+  const [timeout, setTimeoutText] = useState(view?.toolCallTimeoutMs == null ? '' : String(view.toolCallTimeoutMs))
   const [failFast, setFailFast] = useState(view?.failOnStartupError === true)
   const [reconnectEnabled, setReconnectEnabled] = useState(view === null || view.reconnectEnabled === null ? true : view.reconnectEnabled)
   const [reconnectAttempts, setReconnectAttempts] = useState(view === null || view.reconnectMaxAttempts === null ? '' : String(view.reconnectMaxAttempts))
   const [envRows, setEnvRows] = useState<MapRow[]>(() => initialRows(view?.envKeys ?? []))
   const [headerRows, setHeaderRows] = useState<MapRow[]>(() => initialRows(view?.headerKeys ?? []))
-  const [preview, setPreview] = useState<PatchPreview | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -93,11 +91,11 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
       ...reconnectEnabled === false ? { reconnectEnabled: false } : {},
       ...reconnectAttempts.trim() === '' ? {} : { reconnectMaxAttempts: Number(reconnectAttempts) },
     }
-    return isEdit ? { kind: 'edit', entryId, config } : { kind: 'add', config }
+    return config
   }
 
   // The one field that decides whether the form is runnable at all.
-  const complete = serverName.trim() !== ''
+  const complete = /^[A-Za-z0-9_-]{1,32}$/u.test(serverName.trim())
     && (transport === 'stdio' ? command.trim() !== '' : isAbsoluteHttpUrl(url))
 
   const reset = (): void => {
@@ -105,31 +103,14 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
     setNotice(null)
   }
 
-  /** Show the fragment without writing it. */
-  const doPreview = (): void => {
-    reset()
-    setBusy(true)
-    void Promise.resolve().then(() => actions.previewPatch(JSON.stringify(buildOp()))).then(
-      (result) => { setPreview(result); setBusy(false) },
-      (failure: unknown) => { setError(messageOf(failure)); setBusy(false) },
-    )
-  }
-
-  /** Save in one step: render the fragment, then append it (approval still applies). */
+  /** Store in the plugin-owned file and mount through DSH's official host. */
   const doSave = (): void => {
     reset()
     setBusy(true)
-    const opJson = JSON.stringify(buildOp())
-    void Promise.resolve().then(async () => {
-      const rendered = await actions.previewPatch(opJson)
-      if (rendered.file === null) throw new Error(t('patchFileUnknown'))
-      const written = await actions.writePatch(opJson, true)
-      return { rendered, written }
-    }).then(
-      ({ written }) => {
+    void Promise.resolve().then(() => actions.saveManaged(JSON.stringify(buildOp()), isEdit ? entryId : undefined)).then(
+      () => {
         setBusy(false)
-        setPreview(null)
-        setNotice(t('writeDone').replace('{file}', written.file).replace('{backup}', written.backupPath))
+        setNotice(t('writeDone').replace('{file}', 'mcp-workbench/servers.json'))
         onWritten()
         onClose()
       },
@@ -140,21 +121,16 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
     )
   }
 
-  const copy = (): void => {
-    if (preview === null) return
-    navigator.clipboard?.writeText(preview.fragment).then(
-      () => { setNotice(t('patchCopied')) },
-      (failure: unknown) => { setError(t('copyFailed').replace('{message}', messageOf(failure))) },
-    )
-  }
-
   return (
     <div className="dmcp-editor" data-mcp-editor={isEdit ? entryId : 'new'}>
       <h4 className="dmcp-heading">{isEdit ? t('editorTitleEdit').replace('{name}', view?.serverName ?? '') : t('editorTitleAdd')}</h4>
       <div className="dmcp-form">
         <label className="dmcp-field">
           <span>{t('fieldServerName')}</span>
-          <input type="text" value={serverName} onChange={(event) => { setServerName(event.currentTarget.value) }} />
+          <input type="text" value={serverName} onChange={(event) => { setServerName(event.currentTarget.value) }} pattern="[A-Za-z0-9_-]{1,32}" title="Use 1–32 ASCII letters, digits, hyphens, or underscores" />
+          {serverName.trim() !== '' && !/^[A-Za-z0-9_-]{1,32}$/u.test(serverName.trim())
+            ? <p className="dmcp-error-text">{t('fieldServerNameInvalid')}</p>
+            : null}
         </label>
         <label className="dmcp-field">
           <span>{t('fieldTransport')}</span>
@@ -221,7 +197,6 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
         >
           {busy ? t('saving') : t('writeToProfile')}
         </button>
-        <button type="button" className="dmcp-action" onClick={doPreview} disabled={busy || !complete}>{t('previewPatch')}</button>
         <button type="button" className="dmcp-action" onClick={onClose} disabled={busy}>{t('cancel')}</button>
       </div>
 
@@ -230,18 +205,6 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
       {error !== null ? <p className="dmcp-error-text" role="alert">{error}</p> : null}
       {notice !== null ? <p className="dmcp-notice">{notice}</p> : null}
 
-      {preview !== null ? (
-        <div className="dmcp-patch">
-          <p className="dmcp-hint">
-            {preview.file === null ? t('patchFileUnknown') : t('patchFor').replace('{file}', preview.file)}
-          </p>
-          <pre className="dmcp-fragment">{preview.fragment}</pre>
-          <div className="dmcp-editor-actions">
-            <button type="button" className="dmcp-action" onClick={copy}>{t('copyPatch')}</button>
-            <button type="button" className="dmcp-action" onClick={() => { setPreview(null) }}>{t('hideFragment')}</button>
-          </div>
-        </div>
-      ) : null}
     </div>
   )
 }

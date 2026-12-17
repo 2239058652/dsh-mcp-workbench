@@ -115,7 +115,13 @@ export async function apply(ctx: ClientContext): Promise<void> {
         await scope.remote.mcpWorkbench.setToolHidden(serverName, toolName, hidden),
         'setToolHidden',
       )
-    const injected = (): McpPanelTabInjected => ({ status, probe, previewPatch, writePatch, callTool, reloadServer, setToolHidden })
+    const saveManaged: McpPanelTabInjected['saveManaged'] = async (serverJson, existingId) =>
+      unwrap(await scope.remote.mcpWorkbench.saveManaged(serverJson, existingId), 'saveManaged')
+    const removeManaged: McpPanelTabInjected['removeManaged'] = async id =>
+      unwrap(await scope.remote.mcpWorkbench.removeManaged(id), 'removeManaged')
+    const setManagedEnabled: McpPanelTabInjected['setManagedEnabled'] = async (id, enabled) =>
+      unwrap(await scope.remote.mcpWorkbench.setManagedEnabled(id, enabled), 'setManagedEnabled')
+    const injected = (): McpPanelTabInjected => ({ status, probe, previewPatch, writePatch, callTool, reloadServer, setToolHidden, saveManaged, removeManaged, setManagedEnabled })
     // Left-sidebar entry: the list id addresses the matching `main` panel key,
     // and the sidebar resolves the row label from this registration's metadata.
     slots.inject('sidebar.panellist', () => slots.register({

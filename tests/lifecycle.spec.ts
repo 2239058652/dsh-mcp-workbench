@@ -40,6 +40,14 @@ function fakeJobs() {
 
 async function mount(config: Record<string, unknown> = {}, jobs?: unknown, entries: unknown[] = []) {
   const ctx = new Context()
+  ctx.provide('mcpClientHost', {
+    validate: (value: Record<string, unknown>) => value,
+    mount: () => ({
+      ready: Promise.resolve({ current: () => ({ state: 'connected', toolCount: 0 }), onChange: () => () => undefined }),
+      dispose: async () => undefined,
+    }),
+    probe: async () => ({ ok: true, toolNames: [], durationMs: 1 }),
+  } as never)
   await ctx.plugin(SessionStore)
   const session = ctx.sessions.create(SessionId('dsh-mcp-workbench-lifecycle'))
   ctx.provide('systemPrompt', { tools: () => () => undefined, section: () => () => undefined } as never)
@@ -68,7 +76,7 @@ describe('export contract', () => {
     const unwrapped = loader.unwrapExports(plugin)
     expect(unwrapped).toBe(plugin)
     expect(unwrapped.name).toBe('mcp-workbench')
-    expect(unwrapped.inject).toEqual(['tools', 'loader'])
+    expect(unwrapped.inject).toEqual(['tools', 'loader', 'mcpClientHost'])
     expect(typeof unwrapped.Config).toBe('function')
     expect(typeof unwrapped.apply).toBe('function')
   })

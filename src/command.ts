@@ -485,7 +485,7 @@ export function mcpCommand(service: McpPanelService, language: CommandLanguage =
     name: 'mcp',
     description: 'Show MCP server status, tools, health diagnostics, and enable/disable patch suggestions; trial-call a tool through the official pipeline',
     input: { hint: messages.hint },
-    handler: ({ rawInput, agent }) => {
+    handler: async ({ rawInput, agent }) => {
       const parsed = parseMcpArgs(rawInput)
       if (parsed.kind === 'usage') return { kind: 'error', text: messages.usage }
       const snapshot = service.status()
@@ -534,7 +534,7 @@ export function mcpCommand(service: McpPanelService, language: CommandLanguage =
           // The service throws for stdio rows and for a missing job registry;
           // the command reports those as errors without touching any config.
           try {
-            const started = service.probe(parsed.server)
+            const started = await service.probe(parsed.server)
             return { kind: 'success', text: messages.probeStarted(parsed.server, started.jobId) }
           } catch (error) {
             return { kind: 'error', text: error instanceof Error ? error.message : String(error) }

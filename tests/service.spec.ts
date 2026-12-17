@@ -76,7 +76,7 @@ describe('McpPanelService.probe', () => {
   it('starts an unowned panel-only probe job for a streamable-http server', async () => {
     const jobs = fakeJobs()
     const harness = await mountHarness([mcpRow('mcp-web', HTTP_CONFIG)], {}, jobs as never)
-    const result = harness.service.probe('web')
+    const result = await harness.service.probe('web')
     expect(result.jobId).toBe('mcp-probe-1')
     expect(result.note).toContain('panel-only')
     expect(jobs.started).toEqual([{ kind: 'mcp-probe', label: 'mcp_probe web', owner: undefined }])
@@ -85,7 +85,7 @@ describe('McpPanelService.probe', () => {
   it('starts an unowned panel-only probe job for a stdio server', async () => {
     const jobs = fakeJobs()
     const harness = await mountHarness([mcpRow('mcp-cli', STDIO_CONFIG)], {}, jobs as never)
-    const result = harness.service.probe('cli')
+    const result = await harness.service.probe('cli')
     expect(result.jobId).toBe('mcp-probe-1')
     expect(result.note).toContain('panel-only')
     expect(jobs.started).toEqual([{ kind: 'mcp-probe', label: 'mcp_probe cli', owner: undefined }])
@@ -93,12 +93,12 @@ describe('McpPanelService.probe', () => {
 
   it('rejects unknown names', async () => {
     const harness = await mountHarness([mcpRow('mcp-cli', STDIO_CONFIG)], {}, fakeJobs() as never)
-    expect(() => harness.service.probe('missing')).toThrow('not a configured MCP server (streamable-http or stdio)')
+    await expect(harness.service.probe('missing')).rejects.toThrow('not a configured MCP server (streamable-http or stdio)')
   })
 
   it('fails loudly when no job registry is composed', async () => {
     const harness = await mountHarness([mcpRow('mcp-web', HTTP_CONFIG)])
-    expect(() => harness.service.probe('web')).toThrow('ctx.jobs is not composed')
+    await expect(harness.service.probe('web')).rejects.toThrow('ctx.jobs is not composed')
   })
 
   it('targets nested rows by the bare options.id, not the group-composed entry.id', async () => {
@@ -109,7 +109,7 @@ describe('McpPanelService.probe', () => {
     const jobs = fakeJobs()
     const harness = await mountHarness([nestedMcpRow('include', 'mcp-web', nestedConfig)], {}, jobs as never)
     expect(harness.service.status().servers[0]?.serverName).toBe('entry:mcp-web')
-    const result = harness.service.probe('entry:mcp-web')
+    const result = await harness.service.probe('entry:mcp-web')
     expect(result.jobId).toBe('mcp-probe-1')
   })
 })
@@ -211,7 +211,7 @@ describe('probe retirement', () => {
     // The fetch leg fails fast; the probe settles as `failed`.
     globalThis.fetch = (() => Promise.reject(new Error('connection refused'))) as never
     try {
-      const started = harness.service.probe('web')
+      const started = await harness.service.probe('web')
       expect(harness.service.status().probes[0]!.status).toBe('running')
       for (let tick = 0; tick < 100; tick += 1) {
         if (jobs.removed.includes(started.jobId)) break
@@ -235,7 +235,7 @@ describe('probe retirement', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = (() => new Promise(() => { /* never settles */ })) as never
     try {
-      harness.service.probe('web')
+      await harness.service.probe('web')
       const rows = harness.service.status().probes.filter(view => view.serverName === 'web')
       expect(rows).toHaveLength(1)
       expect(rows[0]!.status).toBe('running')
@@ -263,7 +263,7 @@ describe('probe memory', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = (() => Promise.reject(new Error('connection refused'))) as never
     try {
-      harness.service.probe('web')
+      await harness.service.probe('web')
       await settleProbe(harness, 'web')
       const row = harness.service.status().servers.find(view => view.serverName === 'web')!
       expect(row.probeState).toBe('unreachable')
@@ -284,7 +284,7 @@ describe('probe memory', () => {
       json: async () => ({ result: { serverInfo: { name: 'web', version: '1.0.0' } } }),
     })) as never
     try {
-      harness.service.probe('web')
+      await harness.service.probe('web')
       await settleProbe(harness, 'web')
       expect(harness.service.status().servers[0]!.probeState).toBe('reachable')
     } finally {
@@ -301,7 +301,7 @@ describe('probe memory', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = (() => Promise.reject(new Error('connection refused'))) as never
     try {
-      harness.service.probe('web')
+      await harness.service.probe('web')
       await settleProbe(harness, 'web')
       expect(harness.service.status().servers[0]!.probeState).toBe('unreachable')
       // The fake entry's fiber/init are enough for `reload` to run its path.
@@ -571,5 +571,86 @@ describe('console actions', () => {
     setTimeout(() => { entries[0]!.disabled = true }, 0)
     const result = await write
     expect(result.approvalPath).toBe('interactive-confirmation')
+  })
+})
+
+describe('managed credential lifecycle', () => {
+  it('cleans generated refs on deletion and preserves user-owned refs', async () => {
+    const ownedValues = new Map<string, string>()
+    const unset: string[] = []
+    const harness = await mountHarness()
+    harness.ctx.provide('credentials', {
+      set: async (key: unknown, value: string) => { ownedValues.set(String(key), value) },
+      unset: async (key: unknown) => { unset.push(String(key)); ownedValues.delete(String(key)) },
+      resolve: async (key: unknown) => {
+        const value = ownedValues.get(String(key))
+        return value === undefined ? undefined : { value, source: 'managed' }
+      },
+    } as never)
+    const created = await harness.service.saveManaged(JSON.stringify({
+      serverName: 'credential-owned', transport: 'stdio', command: 'node', env: { TOKEN: 'secret-value' },
+    }))
+    const ownedRef = [...ownedValues.keys()][0]!
+    expect(ownedRef).toMatch(/^MCP_WORKBENCH_[A-F0-9]{32}$/u)
+    await harness.service.removeManaged(created.id)
+    expect(unset).toEqual([ownedRef])
+    expect(ownedValues.has(ownedRef)).toBe(false)
+
+    const external = await mountHarness()
+    external.ctx.provide('credentials', {
+      set: async () => { throw new Error('external refs should not be written') },
+      unset: async (key: unknown) => { unset.push(String(key)) },
+    } as never)
+    const externalServer = await external.service.saveManaged(JSON.stringify({
+      serverName: 'credential-external', transport: 'stdio', command: 'node', env: { TOKEN: '${credential:SHARED_TOKEN}' },
+    }))
+    await external.service.removeManaged(externalServer.id)
+    expect(unset).toEqual([ownedRef])
+  })
+
+  it('cleans superseded owned refs after a successful edit', async () => {
+    const values = new Map<string, string>()
+    const unset: string[] = []
+    const harness = await mountHarness()
+    harness.ctx.provide('credentials', {
+      set: async (key: unknown, value: string) => { values.set(String(key), value) },
+      unset: async (key: unknown) => { unset.push(String(key)); values.delete(String(key)) },
+    } as never)
+    const created = await harness.service.saveManaged(JSON.stringify({
+      serverName: 'credential-edit', transport: 'stdio', command: 'node', env: { TOKEN: 'old-secret' },
+    }))
+    const oldRef = [...values.keys()][0]!
+    await harness.service.saveManaged(JSON.stringify({
+      serverName: 'credential-edit', transport: 'stdio', command: 'node', env: { TOKEN: 'new-secret' },
+    }), created.id)
+    const newRef = [...values.keys()][0]!
+    expect(newRef).not.toBe(oldRef)
+    expect(unset).toEqual([oldRef])
+    expect(values.get(newRef)).toBe('new-secret')
+    await harness.service.removeManaged(created.id)
+    expect(unset).toEqual([oldRef, newRef])
+  })
+
+  it('keeps a disconnected retryable record when credential cleanup fails', async () => {
+    const values = new Map<string, string>()
+    let failCleanup = true
+    const harness = await mountHarness()
+    harness.ctx.provide('credentials', {
+      set: async (key: unknown, value: string) => { values.set(String(key), value) },
+      unset: async (key: unknown) => {
+        if (failCleanup) throw new Error('credential store unavailable')
+        values.delete(String(key))
+      },
+    } as never)
+    const created = await harness.service.saveManaged(JSON.stringify({
+      serverName: 'credential-retry', transport: 'stdio', command: 'node', env: { TOKEN: 'secret' },
+    }))
+    await expect(harness.service.removeManaged(created.id)).rejects.toThrow(/retained so deletion can be retried/u)
+    const row = harness.service.status().servers.find(server => server.serverName === created.serverName)
+    expect(row?.enabled).toBe(false)
+    await expect(harness.service.setManagedEnabled(created.id, true)).rejects.toThrow(/cleanup pending/u)
+    failCleanup = false
+    await harness.service.removeManaged(created.id)
+    expect(harness.service.status().servers.some(server => server.serverName === created.serverName)).toBe(false)
   })
 })

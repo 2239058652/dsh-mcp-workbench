@@ -113,6 +113,33 @@ const PANEL_CSS = `
   outline: 2px solid var(--dsw-alias-brand-primary);
   outline-offset: -2px;
 }
+[data-dsh-mcp-workbench] .dmcp-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px 10px 38px;
+}
+[data-dsh-mcp-workbench] .dmcp-row-actions .dmcp-status {
+  flex: 1 1 100%;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+[data-dsh-mcp-workbench] .dmcp-row-actions .dmcp-error-text {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+[data-dsh-mcp-workbench] .dmcp-delete-target {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+}
+[data-dsh-mcp-workbench] .dmcp-delete-target strong {
+  overflow-wrap: anywhere;
+}
 [data-dsh-mcp-workbench] .dmcp-backdrop {
   position: fixed;
   inset: 0;
@@ -172,6 +199,15 @@ const PANEL_CSS = `
   min-height: 0;
   overflow-y: auto;
   padding: 16px 18px;
+}
+[data-dsh-mcp-workbench] .dmcp-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 18px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+[data-dsh-mcp-workbench] .dmcp-modal-foot .dmcp-editor-actions {
+  justify-content: flex-end;
 }
 [data-dsh-mcp-workbench] .dmcp-detail {
   display: flex;
@@ -853,6 +889,9 @@ const PANEL_CSS = `
   border: 0;
   border-radius: 0;
   background: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
 }
 [data-dsh-mcp-workbench] .dmcp-row + .dmcp-row {
   border-top: 1px solid var(--dsw-alias-border-l2);
@@ -863,6 +902,29 @@ const PANEL_CSS = `
 [data-dsh-mcp-workbench] .dmcp-row-main {
   padding: 9px 12px;
   gap: 9px;
+  grid-column: 1;
+  grid-row: 1;
+}
+[data-dsh-mcp-workbench] .dmcp-row-actions {
+  grid-column: 2;
+  grid-row: 1;
+  justify-content: flex-end;
+  padding: 9px 12px 9px 8px;
+  white-space: nowrap;
+}
+[data-dsh-mcp-workbench] .dmcp-row > .dmcp-card-hint,
+[data-dsh-mcp-workbench] .dmcp-row > .dmcp-card-error {
+  grid-column: 1 / -1;
+}
+@media (max-width: 760px) {
+  [data-dsh-mcp-workbench] .dmcp-row {
+    display: block;
+  }
+  [data-dsh-mcp-workbench] .dmcp-row-actions {
+    padding: 0 12px 9px 38px;
+    justify-content: flex-start;
+    white-space: normal;
+  }
 }
 [data-dsh-mcp-workbench] .dmcp-card-name {
   font-size: 13px;

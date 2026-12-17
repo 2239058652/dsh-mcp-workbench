@@ -40,12 +40,17 @@ import { McpPanelService } from './service.ts'
 import { DEFAULT_CATALOG, mergeCatalog } from './catalog.ts'
 import { hiddenToolNames, installToolMask } from './disable.ts'
 import { MCP_STATUS_EVENT, type McpStatusQuery } from './upstream.ts'
+import { createManagedMcpRuntime } from './managed-runtime.ts'
+import { ManagedServerStore, managedServersPath } from './managed-store.ts'
+import type { ManagedMcpRuntime } from './managed-runtime.ts'
 
 // Service Definition — the panel contract: McpPanelService (Remote namespace mcpWorkbench), the snapshot wire schema, and the config schema.
 export const name = 'mcp-workbench'
 
 /** Hard services: the facts the console reads. `commands`/`jobs` are optional children. */
-export const inject = ['tools', 'loader']
+// The official MCP manager owns the singleton McpClientHost. Depend on that
+// service so this plugin cannot start before the provider is initialized.
+export const inject = ['tools', 'loader', 'mcpClientHost']
 
 export { Config, resolveConfig } from './config.ts'
 export { McpPanelService } from './service.ts'
@@ -88,6 +93,15 @@ export type * from './wire.ts'
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const resolved = resolveConfig(config)
+  let managedRuntime: ManagedMcpRuntime | undefined
+  try {
+    managedRuntime = await createManagedMcpRuntime(ctx, new ManagedServerStore(managedServersPath()))
+  } catch (error) {
+    ctx.logger.warn('dsh-mcp-workbench: managed MCP host is unavailable; managed CRUD is disabled: %s', error instanceof Error ? error.message : String(error))
+  }
+  // Keep a live controller so panel tool visibility changes can reconcile
+  // restrictions already installed on existing agent scopes.
+  const updateToolMask = installToolMask(ctx, hiddenToolNames(resolved.disabledTools))
 
   // Service Provider — mounts McpPanelService and registers the /mcp command and the probe tool through their registries.
   // The service has injects, so its fiber activates asynchronously — await it
@@ -108,6 +122,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     backupCount: resolved.backupCount,
     catalog,
     disabledTools: resolved.disabledTools,
+    updateToolMask,
+    ...(managedRuntime === undefined ? {} : { managedRuntime }),
+    managedFile: managedServersPath(),
   })
   // A02: mounting the service opens an await window inside `apply`. If this
   // fiber was disposed while it resolved, stop here — a listener or tool
@@ -128,9 +145,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // Hide the configured tools from the model: one schema per visible tool
   // rides in the system prompt, so this is where a disabled tool's token cost
   // actually goes away. Applied per agent scope (a global restrict throws).
-  const hidden = hiddenToolNames(resolved.disabledTools)
-  installToolMask(ctx, hidden)
-
   // The /mcp command: only where a human-command registry is composed.
   ctx.inject(['commands'], (scope) => {    scope.effect(() => scope.commands.register(mcpCommand(service, resolved.outputLanguage)), 'dsh-mcp-workbench: /mcp command')
   })

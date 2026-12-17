@@ -47,6 +47,7 @@ describe('diagnoseServer', () => {
     expect(codesOf(facts({ phase: 'waiting' }))).toContain('reconnect-waiting')
     expect(codesOf(facts({ phase: 'connecting', attempt: 10, maxAttempts: 10 }))).toContain('reconnect-exhausted')
     expect(codesOf(facts({ fiberPhase: 'failed' }))).toContain('entry-failed')
+    expect(codesOf(facts({ phase: 'exhausted', fiberPhase: 'failed' }))).not.toContain('reconnect-exhausted')
     expect(codesOf(facts({ probeState: 'unreachable' }))).toContain('connection-refused')
   })
 

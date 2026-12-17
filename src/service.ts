@@ -47,7 +47,7 @@ import {
   type McpLoaderRow,
 } from './aggregate.ts'
 import { groupMcpTools, toolSchemasOf } from './grouping.ts'
-import { hiddenToolNames, restrictAgentTools, toggleHidden } from './disable.ts'
+import { hiddenToolNames, toggleHidden } from './disable.ts'
 import { NAME_PATTERN } from './config.ts'
 import type { ToolVisibilityResult } from './wire.ts'
 import {
@@ -56,6 +56,8 @@ import {
   renderConfigOverride,
   TOOL_FILTER_MARKER,
   resolvePatchOp,
+  validateServerConfig,
+  mergeServerConfig,
   type McpPatchResolution,
   type ResolvedPatchOp,} from './patch.ts'
 import { appendPatchFragment, replaceOwnedBlock } from './write.ts'
@@ -63,6 +65,9 @@ import { createTrialCaller, validateTrialRequest, RESOURCE_TOOL_NAMES, RESOURCE_
 import { probeJob, probeJobLabel, PROBE_KIND, PROBE_LABEL_PREFIX, startProbeJob, type ProbeTarget } from './probe.ts'
 import { sanitizeText } from './sanitize.ts'
 import { exportMcpConfigs, parseMcpConfigsImport } from './config-io.ts'
+import type { ManagedMcpRuntime } from './managed-runtime.ts'
+import { cleanupManagedSecrets, protectManagedSecrets } from './managed-secrets.ts'
+import { managedServersPath } from './managed-store.ts'
 import type { McpServerStatus, McpStatusPhase } from './upstream.ts'
 import type {
   McpCatalogEntryView,
@@ -160,6 +165,12 @@ export interface McpPanelServiceConfig {
   catalog: readonly McpCatalogEntryView[]
   /** Tools hidden from the model, keyed by server name. */
   disabledTools: Readonly<Record<string, readonly string[]>>
+  /** Reconcile the model-visible tool mask on existing agent scopes. */
+  updateToolMask?: (hidden: readonly string[]) => void
+  /** MCP instances owned by this plugin (optional in unit-level construction). */
+  managedRuntime?: ManagedMcpRuntime
+  /** Absolute path to the plugin-owned server file. */
+  managedFile?: string
 }
 
 /** Defaults for direct (non-Loader) service construction. */
@@ -178,6 +189,7 @@ const DEFAULT_SERVICE_CONFIG: McpPanelServiceConfig = {
   backupCount: 5,
   catalog: [],
   disabledTools: {},
+  managedFile: managedServersPath(),
 }
 
 /**
@@ -200,6 +212,70 @@ function isAgentRunning(agent: unknown): boolean {
   }
 }
 
+/** Map the official client status face into the console's existing vocabulary. */
+function projectManagedStatus(serverName: string, value: unknown): McpServerStatus | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const status = value as Record<string, unknown>
+  const state = status['state']
+  const attempt = typeof status['attempt'] === 'number' ? status['attempt'] : 0
+  const error = typeof status['lastError'] === 'string' ? status['lastError']
+    : typeof status['error'] === 'string' ? status['error'] : undefined
+  const connectedAt = typeof status['connectedAt'] === 'number' ? status['connectedAt'] : undefined
+  let phase: McpStatusPhase
+  if (state === 'connected') phase = 'connected'
+  else if (state === 'connecting') phase = 'connecting'
+  else if (state === 'reconnecting' || state === 'waiting-credentials' || state === 'waiting-authorization') phase = 'waiting'
+  else if (state === 'failed' || status['phase'] === 'failed') phase = 'exhausted'
+  else if (state === 'closed') phase = 'disposed'
+  else return undefined
+  return {
+    serverName,
+    phase,
+    attempt,
+    maxAttempts: typeof status['maxAttempts'] === 'number' ? status['maxAttempts'] : 0,
+    ...(typeof status['nextRetryAtMs'] === 'number' ? { delayMs: Math.max(0, status['nextRetryAtMs'] - Date.now()) } : {}),
+    ...(error === undefined ? {} : { error }),
+    toolCount: typeof status['toolCount'] === 'number' ? status['toolCount'] : 0,
+    ...(connectedAt === undefined ? {} : { connectedAt }),
+  }
+}
+
+/** Find credential refs in persisted metadata and MCP config templates. */
+function credentialRefsInValue(value: unknown, output: Set<string>): void {
+  if (typeof value === 'string') {
+    for (const match of value.matchAll(/\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/gu)) output.add(match[1]!)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) credentialRefsInValue(item, output)
+    return
+  }
+  if (typeof value === 'object' && value !== null) {
+    for (const nested of Object.values(value)) credentialRefsInValue(nested, output)
+  }
+}
+
+/** Credential refs still referenced by another managed or profile MCP row. */
+function credentialRefsStillUsed(
+  ctx: Context,
+  runtime: ManagedMcpRuntime,
+  skipManagedId?: string,
+): Set<string> {
+  const refs = new Set<string>()
+  for (const record of runtime.list()) {
+    if (record.id === skipManagedId) continue
+    for (const value of Object.values(record.credentials)) {
+      for (const ref of value.split(',')) if (ref !== '') refs.add(ref)
+    }
+    credentialRefsInValue(record.config, refs)
+  }
+  for (const entry of ctx.loader.entries()) {
+    if (entry.options.name !== MCP_CLIENT_MODULE) continue
+    credentialRefsInValue(entry.options.config, refs)
+  }
+  return refs
+}
+
 /** MCP management console service, exported over the `mcpWorkbench` Remote namespace. */
 export class McpPanelService extends TypertRemoteService {
   static inject = ['loader', 'tools']
@@ -212,6 +288,7 @@ export class McpPanelService extends TypertRemoteService {
    * reading the pre-write value.
    */
   private hiddenTools: Readonly<Record<string, readonly string[]>>
+  private readonly updateToolMask: ((hidden: readonly string[]) => void) | undefined
   private readonly statuses = new Map<string, McpServerStatus>()
   /** Cumulative reconnect attempts observed per server namespace. */
   private readonly reconnects = new Map<string, number>()
@@ -240,6 +317,8 @@ export class McpPanelService extends TypertRemoteService {
    * for this process, exactly like the job registry itself.
    */
   private readonly probeLog: McpProbeView[] = []
+  /** Serialize managed configuration and lifecycle changes so namespace preflight cannot race. */
+  private managedMutationQueue: Promise<void> = Promise.resolve()
 
 /** The trial caller with this instance's own callId sequence. */
 private readonly trialCaller = createTrialCaller()
@@ -253,6 +332,7 @@ private readonly trialCaller = createTrialCaller()
   constructor(ctx: Context, private readonly config: McpPanelServiceConfig = DEFAULT_SERVICE_CONFIG) {
     super(ctx, 'mcpWorkbench')
     this.hiddenTools = config.disabledTools
+    this.updateToolMask = config.updateToolMask
     if (config.passiveProbeEnabled) {
       const timer = setInterval(() => { void this.runPassiveProbes() }, config.passiveProbeIntervalMs)
       // An armed probe timer must never hold the process open on its own.
@@ -329,6 +409,30 @@ private readonly trialCaller = createTrialCaller()
         config: entry.options.config,
       })
     }
+    const managedStatuses = new Map(this.statuses)
+    const managedReconnects = new Map(this.reconnects)
+    const managedObservedAt = new Map(this.observedAt)
+    for (const record of this.config.managedRuntime?.list() ?? []) {
+      const serverName = serverNameOf(record.config, record.id)
+      const current = this.config.managedRuntime?.status(record.id)
+      const projected = projectManagedStatus(serverName, current)
+      const mountFailed = typeof current === 'object' && current !== null
+        && (current as Record<string, unknown>)['phase'] === 'failed'
+      if (projected !== undefined) {
+        managedStatuses.set(serverName, projected)
+        managedObservedAt.set(serverName, Date.now())
+        managedReconnects.set(serverName, projected.phase === 'connecting' || projected.phase === 'waiting'
+          ? Math.max(0, projected.attempt)
+          : 0)
+      }
+      rows.push({
+        entryId: `managed:${record.id}`,
+        disabled: record.enabled === false,
+        fiberPhase: mountFailed ? 'failed'
+          : projected?.phase === 'connected' ? 'active' : projected?.phase === 'connecting' ? 'loading' : 'active',
+        config: record.config,
+      })
+    }
     const schemas = toolSchemasOf(this.ctx.tools)
     const configuredNames = rows.map(row => serverNameOf(row.config, `entry:${row.entryId}`))
     const groups = groupMcpTools(schemas, configuredNames)
@@ -355,13 +459,13 @@ private readonly trialCaller = createTrialCaller()
       rows,
       groups: markedGroups,
       facts: {
-        statuses: this.statuses,
-        reconnects: this.reconnects,
-        observedAt: this.observedAt,
+        statuses: managedStatuses,
+        reconnects: managedReconnects,
+        observedAt: managedObservedAt,
         probeStates: this.probeStates,
       },
       probes: this.probeViews(),
-      patchFile: this.patchFile(),
+      patchFile: this.config.managedFile ?? this.patchFile(),
       refreshIntervalMs: this.config.refreshIntervalMs,
       capabilities: {
         resources: { available: resourcesAvailable },
@@ -372,7 +476,9 @@ private readonly trialCaller = createTrialCaller()
         timeoutMs: this.config.trialTimeoutMs,
         maxResultChars: this.config.trialMaxResultChars,
       },
-      writeEnabled: this.config.writeEnabled,
+      // The editor writes only the plugin-owned managed store; the legacy
+      // profile-patch kill switch must not disable managed CRUD.
+      writeEnabled: this.config.managedRuntime !== undefined,
       catalog: this.config.catalog,
     })
   }
@@ -386,7 +492,28 @@ private readonly trialCaller = createTrialCaller()
    * @param serverName - configured namespace.
    * @returns the started job id and where the result lands.
    */
-  probe(serverName: string): ProbeStarted {
+  async probe(serverName: string): Promise<ProbeStarted> {
+    const managed = this.config.managedRuntime?.list().find(record => serverNameOf(record.config, record.id) === serverName)
+    if (managed !== undefined) {
+      const jobs = this.ctx.get('jobs')
+      if (jobs === undefined) throw new Error('dsh-mcp-workbench: ctx.jobs is not composed — the panel probe action needs a background-job registry')
+      const jobId = startProbeJob(jobs, { kind: 'host', probe: async signal => {
+        const result = await this.config.managedRuntime?.probe(managed.id, this.config.probeTimeoutMs, signal) as Record<string, unknown> | undefined
+        const payload = typeof result === 'object' && result !== null ? result : {}
+        const success = payload['ok'] === true
+        const detail = success
+          ? `connected${typeof payload['durationMs'] === 'number' ? ` in ${payload['durationMs']}ms` : ''}${Array.isArray(payload['toolNames']) ? `; ${payload['toolNames'].length} tools` : ''}`
+          : String(payload['message'] ?? 'probe failed')
+        return { status: success ? 'completed' : 'failed', detail: sanitizeText(detail) }
+      } }, this.config.probeTimeoutMs, probeJobLabel(serverName), (jobId, settlement) => {
+        const now = Date.now()
+        const view: McpProbeView = { id: jobId, serverName, status: settlement.status, startedAt: now, finishedAt: now, detail: settlement.detail }
+        this.probeLog.push(view)
+        this.trimProbeLog()
+        this.probeStates.set(serverName, { state: settlement.status === 'completed' ? 'reachable' : 'unreachable', checkedAt: now })
+      })
+      return { jobId, note: 'Probe results are shown in the MCP settings panel.' }
+    }
     const target = this.probeSpec(serverName)
     if (target === undefined) {
       throw new Error(`dsh-mcp-workbench: "${serverName}" is not a configured MCP server (streamable-http or stdio)`)
@@ -527,9 +654,7 @@ private readonly trialCaller = createTrialCaller()
     this.hiddenTools = next
     // Live agents first: a model call admitted after this point already reads
     // the narrowed schema set. New agents pick it up in disable.ts.
-    const hiddenNames = hiddenToolNames(next)
-    const known = new Set(toolSchemasOf(this.ctx.tools).map(tool => tool.name))
-    for (const agent of this.agents().list()) restrictAgentTools(agent.ctx, hiddenNames, known)
+    this.updateToolMask?.(hiddenToolNames(next))
     const total = Object.values(next).reduce((sum, names) => sum + names.length, 0)
     return {
       serverName,
@@ -538,6 +663,119 @@ private readonly trialCaller = createTrialCaller()
       note: hidden
         ? `"${toolName}" is now hidden from the model (${total} tool(s) hidden in total). Applies to this session immediately; the config override is appended to the profile patch layer.`
         : `"${toolName}" is visible to the model again (${total} tool(s) still hidden).`,
+    }
+  }
+
+  /** Save a plugin-owned MCP server; the official DSH client mounts it. */
+  async saveManaged(serverJson: string, existingId?: string): Promise<{ id: string; serverName: string }> {
+    return this.withManagedMutation(async () => {
+    const runtime = this.config.managedRuntime
+    if (runtime === undefined) throw new Error('Managed MCP runtime is unavailable')
+    let input: unknown
+    try { input = JSON.parse(serverJson) } catch { throw new Error('Server config must be valid JSON') }
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) throw new Error('Server config must be an object')
+    const validated = validateServerConfig(input)
+    if (!validated.ok) throw new Error(validated.issues.map(issue => issue.text).join('; '))
+    const candidate = { ...validated.config } as Record<string, unknown>
+    delete candidate['keepEnv']
+    delete candidate['keepHeaders']
+    const reconnect = {
+      ...(candidate['reconnectEnabled'] === false ? { enabled: false } : {}),
+      ...(typeof candidate['reconnectMaxAttempts'] === 'number' ? { maxAttempts: candidate['reconnectMaxAttempts'] } : {}),
+    }
+    delete candidate['reconnectEnabled']
+    delete candidate['reconnectMaxAttempts']
+    if (Object.keys(reconnect).length > 0) candidate['reconnect'] = reconnect
+    const managed = runtime.list().find(record => record.id === existingId)
+    if (existingId !== undefined && managed === undefined) throw new Error(`Managed server not found: ${existingId}`)
+    if (managed?.credentialCleanupPending === true) {
+      throw new Error('This MCP server has credential cleanup pending; retry deleting it before editing')
+    }
+    const raw = managed?.config
+    const safeConfig = raw === undefined ? candidate
+      : mergeServerConfig(raw, validated.config, configViewOf(raw, existingId ?? 'server'))
+    const id = existingId ?? validated.config.serverName
+    const host = this.ctx.get('mcpClientHost') as { validate(input: Record<string, unknown>, path: readonly string[]): unknown } | undefined
+    if (host === undefined) throw new Error('Official MCP host is unavailable')
+    host.validate(safeConfig, ['mcp-workbench', id])
+    const previousOwned = managed?.ownedCredentials ?? []
+    const protectedRecord = await protectManagedSecrets(this.ctx, id, safeConfig, previousOwned)
+    try {
+      if (existingId === undefined) await runtime.add(protectedRecord)
+      else await runtime.edit(existingId, protectedRecord)
+    } catch (error) {
+      const newlyCreated = protectedRecord.ownedCredentials?.filter(ref => !previousOwned.includes(ref)) ?? []
+      const stillUsed = credentialRefsStillUsed(this.ctx, runtime)
+      try { await cleanupManagedSecrets(this.ctx, newlyCreated.filter(ref => !stillUsed.has(ref))) }
+      catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Managed MCP save failed and newly-created credentials could not be rolled back')
+      }
+      throw error
+    }
+    if (managed !== undefined) {
+      const referenced = new Set(Object.values(protectedRecord.credentials).flatMap(value => value.split(',')).filter(Boolean))
+      for (const ref of credentialRefsStillUsed(this.ctx, runtime)) referenced.add(ref)
+      const noLongerReferenced = previousOwned.filter(ref => !referenced.has(ref))
+      try {
+        await cleanupManagedSecrets(this.ctx, noLongerReferenced)
+        await runtime.forgetOwnedCredentials(id, noLongerReferenced)
+      }
+      catch (error) {
+        // The live config and durable row were already committed. Keep every
+        // owned ref in metadata so a later edit or deletion can retry cleanup.
+        this.ctx.logger.warn('dsh-mcp-workbench: edited server %s but could not clean every superseded MCP credential: %s', id, error instanceof Error ? error.message : String(error))
+      }
+    }
+    return { id, serverName: validated.config.serverName }
+    })
+  }
+
+  /** Permanently remove one plugin-owned row and its live DSH connection. */
+  async removeManaged(id: string): Promise<boolean> {
+    return this.withManagedMutation(async () => {
+    const runtime = this.config.managedRuntime
+    if (runtime === undefined) throw new Error('Managed MCP runtime is unavailable')
+    const record = runtime.list().find(item => item.id === id)
+    if (record === undefined) throw new Error(`Managed MCP server not found: ${id}`)
+    // Disconnect before removing credentials so an active MCP transport never
+    // observes its own credentials disappearing during an in-flight call.
+    await runtime.setEnabled(id, false)
+    // Persist a retry marker before the first unset. If cleanup or the final
+    // store removal fails, startup and later UI actions keep this row disabled.
+    await runtime.edit(id, { ...record, enabled: false, credentialCleanupPending: true })
+    try {
+      const stillUsed = credentialRefsStillUsed(this.ctx, runtime, id)
+      await cleanupManagedSecrets(this.ctx, (record.ownedCredentials ?? []).filter(ref => !stillUsed.has(ref)))
+    } catch (error) {
+      throw new Error(`Credential cleanup failed; the server is disconnected and retained so deletion can be retried: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    await runtime.remove(id)
+    return true
+    })
+  }
+
+  /** Persistently enable or disable one plugin-owned MCP server. */
+  async setManagedEnabled(id: string, enabled: boolean): Promise<boolean> {
+    return this.withManagedMutation(async () => {
+      const runtime = this.config.managedRuntime
+      if (runtime === undefined) throw new Error('Managed MCP runtime is unavailable')
+      if (enabled && runtime.list().find(record => record.id === id)?.credentialCleanupPending === true) {
+        throw new Error('This MCP server has credential cleanup pending; retry deleting it before enabling')
+      }
+      await runtime.setEnabled(id, enabled)
+      return enabled
+    })
+  }
+
+  private async withManagedMutation<T>(operation: () => Promise<T>): Promise<T> {
+    let release!: () => void
+    const previous = this.managedMutationQueue
+    this.managedMutationQueue = new Promise<void>(resolve => { release = resolve })
+    await previous
+    try {
+      return await operation()
+    } finally {
+      release()
     }
   }
 
@@ -552,13 +790,6 @@ private readonly trialCaller = createTrialCaller()
       }
     }
     return null
-  }
-
-  /** The live agent registry face. */
-  private agents(): { list: () => Iterable<{ ctx: Context }> } {
-    const agents = this.ctx.get('agents') as { list: () => Iterable<{ ctx: Context }> } | undefined
-    if (agents === undefined) throw new Error('dsh-mcp-workbench: ctx.agents is not composed — cannot apply a tool filter')
-    return agents
   }
 
 
@@ -750,6 +981,15 @@ private readonly trialCaller = createTrialCaller()
   async reload(serverName: string): Promise<ReloadResult> {
     const wanted = serverName.trim()
     if (wanted === '') throw new Error('dsh-mcp-workbench: reload requires a serverName')
+    const managed = this.config.managedRuntime?.list().find(record => serverNameOf(record.config, record.id) === wanted)
+    if (managed !== undefined) {
+      await this.config.managedRuntime?.reload(managed.id)
+      this.probeStates.delete(wanted)
+      for (let index = this.probeLog.length - 1; index >= 0; index -= 1) {
+        if (this.probeLog[index]?.serverName === wanted) this.probeLog.splice(index, 1)
+      }
+      return { serverName: wanted, entryId: `managed:${managed.id}`, note: 'The managed connection was restarted through the official DSH MCP host.' }
+    }
     for (const entry of this.ctx.loader.entries()) {
       if (entry.options.name !== MCP_CLIENT_MODULE) continue
       const config = entry.options.config as { serverName?: unknown } | undefined
