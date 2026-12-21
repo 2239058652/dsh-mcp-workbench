@@ -55,7 +55,10 @@ describe('tool change tracking', () => {
   })
 
   afterEach(async () => {
-    await rm(testHome, { recursive: true, force: true })
+    // Let lazy activation writes settle before Windows tries to delete their
+    // temp files; retries cover a still-closing handle.
+    await new Promise(resolve => setTimeout(resolve, 25))
+    await rm(testHome, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
 
   it('records a baseline, then reports additions and removals until marked read', async () => {
@@ -243,12 +246,9 @@ describe('tool change tracking', () => {
     expect(third.toolActivations.demo?.['mcp__demo__gamma']).toEqual(expect.any(Number))
     expect(third.toolActivations.demo?.['mcp__demo__gamma']).toBeGreaterThanOrEqual(alphaActivatedAt as number)
 
-    // The lazy write settles asynchronously; wait for it, then verify the file.
-    for (let tick = 0; tick < 100; tick += 1) {
-      const saved = await loadToolActivations(toolActivationsPath())
-      if (saved.activations.demo?.['mcp__demo__gamma'] !== undefined) break
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
+    // Wait for the queued writer deterministically; polling the file while a
+    // rename is in flight can fail on Windows with a sharing violation.
+    await harness.service.flushToolActivations()
     const saved = await loadToolActivations(toolActivationsPath())
     expect(saved.activations.demo?.['mcp__demo__alpha']).toBe(alphaActivatedAt)
     expect(saved.activations.demo?.['mcp__demo__gamma']).toEqual(expect.any(Number))
@@ -277,11 +277,9 @@ describe('tool change tracking', () => {
     registerTool(first, 'mcp__demo__alpha', 'Alpha')
     const activatedAt = first.service.status().toolActivations.demo?.['mcp__demo__alpha']
     expect(activatedAt).toEqual(expect.any(Number))
-    for (let tick = 0; tick < 100; tick += 1) {
-      const saved = await loadToolActivations(toolActivationsPath())
-      if (saved.activations.demo?.['mcp__demo__alpha'] !== undefined) break
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
+    await first.service.flushToolActivations()
+    expect((await loadToolActivations(toolActivationsPath())).activations.demo?.['mcp__demo__alpha'])
+      .toBe(activatedAt)
 
     const second = await mountHarness([mcpRow('mcp-demo', DEMO_CONFIG)])
     connect(second)
@@ -293,11 +291,11 @@ describe('tool change tracking', () => {
     const harness = await mountHarness([mcpRow('mcp-demo', DEMO_CONFIG)])
     connect(harness)
     registerTool(harness, 'mcp__demo__alpha', 'Alpha')
-    let saved = await loadToolActivations(toolActivationsPath())
-    for (let tick = 0; tick < 100 && saved.activations.demo?.['mcp__demo__alpha'] === undefined; tick += 1) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-      saved = await loadToolActivations(toolActivationsPath())
-    }
+    // The registry-change sweep runs in a microtask; let it start, then wait
+    // for its write instead of racing it with repeated reads.
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await harness.service.flushToolActivations()
+    const saved = await loadToolActivations(toolActivationsPath())
     expect(saved.activations.demo?.['mcp__demo__alpha']).toEqual(expect.any(Number))
   })
 
@@ -311,7 +309,8 @@ describe('tool change tracking', () => {
       toolCount: 1,
     })
     registerTool(harness, 'mcp__demo__alpha', 'Alpha')
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await harness.service.flushToolActivations()
     expect((await loadToolActivations(toolActivationsPath())).activations.demo?.['mcp__demo__alpha'])
       .toBeUndefined()
 
@@ -322,11 +321,9 @@ describe('tool change tracking', () => {
       maxAttempts: 3,
       toolCount: 1,
     })
-    let saved = await loadToolActivations(toolActivationsPath())
-    for (let tick = 0; tick < 100 && saved.activations.demo?.['mcp__demo__alpha'] === undefined; tick += 1) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-      saved = await loadToolActivations(toolActivationsPath())
-    }
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await harness.service.flushToolActivations()
+    const saved = await loadToolActivations(toolActivationsPath())
     expect(saved.activations.demo?.['mcp__demo__alpha']).toEqual(expect.any(Number))
   })
 
@@ -354,7 +351,8 @@ describe('tool change tracking', () => {
         } as never)
       },
     )
-    await new Promise(resolve => setTimeout(resolve, 25))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await harness.service.flushToolActivations()
     expect(harness.service.status().servers[0]?.phase).toBe('exhausted')
     expect((await loadToolActivations(toolActivationsPath())).activations.demo?.['mcp__demo__alpha'])
       .toBeUndefined()
@@ -368,14 +366,11 @@ describe('tool change tracking', () => {
       registerTool(harness, 'mcp__demo__alpha', 'Alpha')
       const activatedAt = harness.service.status().toolActivations.demo?.['mcp__demo__alpha']
       expect(activatedAt).toEqual(expect.any(Number))
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await harness.service.flushToolActivations()
       await rm(toolActivationsPath(), { recursive: true, force: true })
       harness.service.status()
-      let saved = await loadToolActivations(toolActivationsPath())
-      for (let tick = 0; tick < 100 && saved.activations.demo?.['mcp__demo__alpha'] === undefined; tick += 1) {
-        await new Promise(resolve => setTimeout(resolve, 10))
-        saved = await loadToolActivations(toolActivationsPath())
-      }
+      await harness.service.flushToolActivations()
+      const saved = await loadToolActivations(toolActivationsPath())
       expect(saved.activations.demo?.['mcp__demo__alpha']).toBe(activatedAt)
     } finally {
       await rm(toolActivationsPath(), { recursive: true, force: true })

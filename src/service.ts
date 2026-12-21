@@ -611,6 +611,16 @@ private readonly trialCaller = createTrialCaller()
     }).finally(() => { this.activationWriteInFlight = false })
   }
 
+  /** Wait for queued activation-time writes to settle (tests and teardown). */
+  async flushToolActivations(): Promise<void> {
+    await this.activationsQueue
+    // The writer's catch/finally chain clears the in-flight flag a microtask
+    // after the queue promise settles; let it finish before returning.
+    while (this.activationWriteInFlight) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+  }
+
   /** Queue one coalesced activation sweep; a tool batch emits many changes. */
   private scheduleActivationSweep(): void {
     if (this.activationSweepQueued) return

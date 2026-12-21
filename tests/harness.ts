@@ -8,7 +8,8 @@
  */
 
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll } from 'vitest'
@@ -23,7 +24,12 @@ import type { McpPanelService } from '../src/service.ts'
 // Never let plugin lifecycle tests read or mutate the user's real DSH_HOME.
 const testDshHome = mkdtempSync(join(tmpdir(), 'dsh-mcp-workbench-tests-'))
 process.env.DSH_HOME = testDshHome
-afterAll(() => { rmSync(testDshHome, { recursive: true, force: true }) })
+afterAll(async () => {
+  // Activation-time writes are lazy; on Windows an in-flight rename can keep
+  // the temp directory busy briefly, so give it a moment and retry.
+  await new Promise(resolve => setTimeout(resolve, 25))
+  await rm(testDshHome, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+})
 
 /** Fake loader entry: the stable Entry face the service reads. */
 export interface FakeEntry {
