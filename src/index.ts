@@ -43,6 +43,8 @@ import { MCP_STATUS_EVENT, type McpStatusQuery } from './upstream.ts'
 import { createManagedMcpRuntime } from './managed-runtime.ts'
 import { ManagedServerStore, managedServersPath } from './managed-store.ts'
 import type { ManagedMcpRuntime } from './managed-runtime.ts'
+import { loadToolBaseline, toolBaselinePath } from './tool-baseline.ts'
+import { emptyToolActivations, loadToolActivations, toolActivationsPath } from './tool-activations.ts'
 
 // Service Definition — the panel contract: McpPanelService (Remote namespace mcpWorkbench), the snapshot wire schema, and the config schema.
 export const name = 'mcp-workbench'
@@ -81,6 +83,29 @@ export { DEFAULT_CATALOG, CATALOG_SCHEMA, mergeCatalog, catalogToConfigInput, ca
 export type { CatalogEntry, CatalogIssue } from './catalog.ts'
 export { exportMcpConfigs, parseMcpConfigsImport, MCP_CONFIG_EXPORT_SCHEMA } from './config-io.ts'
 export type { McpConfigExportRow, McpConfigImportRow } from './config-io.ts'
+export {
+  toolBaselinePath,
+  loadToolBaseline,
+  saveToolBaseline,
+  parseToolBaseline,
+  diffToolChanges,
+  buildToolBaseline,
+  isToolListCurrent,
+  countBaselineTools,
+  type ToolBaseline,
+  type ToolBaselineEntry,
+} from './tool-baseline.ts'
+export {
+  toolActivationsPath,
+  loadToolActivations,
+  saveToolActivations,
+  parseToolActivations,
+  recordActiveTools,
+  activationOf,
+  emptyToolActivations,
+  type ToolActivations,
+  type ActiveToolRef,
+} from './tool-activations.ts'
 export type * from './wire.ts'
 
 /**
@@ -93,6 +118,20 @@ export type * from './wire.ts'
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const resolved = resolveConfig(config)
+  const toolBaselineFile = toolBaselinePath()
+  let toolBaseline = null
+  try {
+    toolBaseline = await loadToolBaseline(toolBaselineFile)
+  } catch (error) {
+    ctx.logger.warn('dsh-mcp-workbench: tool baseline could not be loaded; change tracking starts fresh: %s', error instanceof Error ? error.message : String(error))
+  }
+  const toolActivationsFile = toolActivationsPath()
+  let toolActivations = emptyToolActivations()
+  try {
+    toolActivations = await loadToolActivations(toolActivationsFile)
+  } catch (error) {
+    ctx.logger.warn('dsh-mcp-workbench: tool activation times could not be loaded; starting fresh: %s', error instanceof Error ? error.message : String(error))
+  }
   let managedRuntime: ManagedMcpRuntime | undefined
   try {
     managedRuntime = await createManagedMcpRuntime(ctx, new ManagedServerStore(managedServersPath()))
@@ -125,6 +164,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     updateToolMask,
     ...(managedRuntime === undefined ? {} : { managedRuntime }),
     managedFile: managedServersPath(),
+    toolBaselineFile,
+    toolBaseline,
+    toolActivationsFile,
+    toolActivations,
   })
   // A02: mounting the service opens an await window inside `apply`. If this
   // fiber was disposed while it resolved, stop here — a listener or tool
@@ -141,6 +184,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (query !== undefined) {
     for (const status of query.list()) service.observe(status)
   }
+  // Catch up tools that were already registered when this service mounted,
+  // now that the upstream status seed has been applied (so a down row's stale
+  // registrations are not mistaken for active tools).
+  service.primeActivations()
 
   // Hide the configured tools from the model: one schema per visible tool
   // rides in the system prompt, so this is where a disabled tool's token cost

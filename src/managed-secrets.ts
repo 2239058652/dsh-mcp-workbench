@@ -8,6 +8,20 @@ interface CredentialService {
   unset(ref: unknown): Promise<void>
 }
 
+/**
+ * Reject URL userinfo and sensitive query parameters before saving or probing.
+ * Configured credentials belong in env/headers so DSH can store and redact
+ * them; literal URL credentials would leak through transport error text.
+ */
+export function assertNoUrlCredentials(endpoint: string): void {
+  if (endpoint === '') return
+  const url = new URL(endpoint)
+  const sensitiveQuery = [...url.searchParams.keys()].find(key => /token|secret|password|api[-_]?key|auth/iu.test(key))
+  if (url.username !== '' || url.password !== '' || sensitiveQuery !== undefined) {
+    throw new Error('Credentials in URL userinfo or sensitive query parameters are not supported; move them to a request header so DSH can store them securely')
+  }
+}
+
 /** A DSH CredentialRef name; deliberately independent of serverName syntax. */
 export function managedCredentialRef(): string {
   return `MCP_WORKBENCH_${randomUUID().replaceAll('-', '').toUpperCase()}`
@@ -26,13 +40,7 @@ export async function protectManagedSecrets(
   }
   const safeConfig = structuredClone(config)
   const endpoint = safeConfig['url']
-  if (typeof endpoint === 'string' && endpoint !== '') {
-    const url = new URL(endpoint)
-    const sensitiveQuery = [...url.searchParams.keys()].find(key => /token|secret|password|api[-_]?key|auth/iu.test(key))
-    if (url.username !== '' || url.password !== '' || sensitiveQuery !== undefined) {
-      throw new Error('Credentials in URL userinfo or sensitive query parameters are not supported; move them to a request header so DSH can store them securely')
-    }
-  }
+  if (typeof endpoint === 'string') assertNoUrlCredentials(endpoint)
   const references: Record<string, string> = {}
   const owned = new Set(existingOwned.filter(isWorkbenchCredentialRef))
   const newlyCreated: string[] = []

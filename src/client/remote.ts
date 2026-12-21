@@ -11,12 +11,14 @@
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { MCP_PANEL_INVOCATIONS } from '../wire.ts'
 import type {
+  McpConnectionTestResult,
   McpPanelSnapshot,
   McpTrialResultWire,
   PatchPreview,
   PatchWriteResult,
   ProbeStarted,
   ReloadResult,
+  ToolBaselineAck,
   ToolVisibilityResult,
 } from '../wire.ts'
 
@@ -24,6 +26,10 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   interface TypertRemoteNamespace$mcpWorkbench {
     /** Read the current console snapshot. */
     status: () => Promise<RemoteResult<McpPanelSnapshot>>
+    /** Confirm the current tool list as the change-detection baseline. */
+    markToolsRead: () => Promise<RemoteResult<ToolBaselineAck>>
+    /** Probe an unsaved editor draft through the official MCP host. */
+    testConnection: (serverJson: string, existingId?: string) => Promise<RemoteResult<McpConnectionTestResult>>
     /** Start a one-shot connectivity probe of one streamable-http server. */
     probe: (serverName: string) => Promise<RemoteResult<ProbeStarted>>
     /** Render one CRUD operation as its patch fragment (no write). */
@@ -42,6 +48,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   }
   interface TypertRemoteMap {
     'mcpWorkbench/status': () => Promise<RemoteResult<McpPanelSnapshot>>
+    'mcpWorkbench/markToolsRead': () => Promise<RemoteResult<ToolBaselineAck>>
+    'mcpWorkbench/testConnection': (serverJson: string, existingId?: string) => Promise<RemoteResult<McpConnectionTestResult>>
     'mcpWorkbench/probe': (serverName: string) => Promise<RemoteResult<ProbeStarted>>
     'mcpWorkbench/previewPatch': (opJson: string) => Promise<RemoteResult<PatchPreview>>
     'mcpWorkbench/writePatch': (opJson: string, confirmed: boolean, sessionId?: string) => Promise<RemoteResult<PatchWriteResult>>

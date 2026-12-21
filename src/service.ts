@@ -6,7 +6,7 @@
  * automatic backup), and `callTool` (a tool trial through the OFFICIAL
  * `ctx.tools.execute` pipeline) — and the panel probe action.
  *
- * Data sources, all read-only:
+ * Data sources:
  * - `ctx.loader` — mcp-client rows (raw config, effective disabled, fiber phase).
  * - the tool registry snapshot (via DSH 0.2.x `schemas()` or newer `getAll()`) / `ctx.tools.execute()` — registered `mcp__*` tools
  *   and the official execution pipeline (permission + approval + guards).
@@ -16,6 +16,9 @@
  *   visible to EVERY session's job list, so settled probes would accumulate
  *   in a process-lifetime list the panel's own cap cannot bound.
  * - `ctx.approval` / `ctx.agents` — feature-detected approval routing.
+ * - the plugin-owned activation-time store — first active timestamps, recorded
+ *   lazily when a live, model-visible tool is first observed (the only write
+ *   `status()` can trigger; configuration and the registry stay untouched).
  *
  * Connection status is reported honestly: without upstream observations the
  * view reads `unknown` with `statusSource: 'derived'`; the panel never infers
@@ -63,14 +66,31 @@ import {
 import { appendPatchFragment, replaceOwnedBlock } from './write.ts'
 import { createTrialCaller, validateTrialRequest, RESOURCE_TOOL_NAMES, RESOURCE_TOOL_SET, type McpAgentRegistryFace, type McpTrialRequest } from './trial.ts'
 import { probeJob, probeJobLabel, PROBE_KIND, PROBE_LABEL_PREFIX, startProbeJob, type ProbeTarget } from './probe.ts'
-import { sanitizeText } from './sanitize.ts'
+import { redactLiteralValues, sanitizeError, sanitizeText } from './sanitize.ts'
 import { exportMcpConfigs, parseMcpConfigsImport } from './config-io.ts'
 import type { ManagedMcpRuntime } from './managed-runtime.ts'
-import { cleanupManagedSecrets, protectManagedSecrets } from './managed-secrets.ts'
+import { assertNoUrlCredentials, cleanupManagedSecrets, protectManagedSecrets } from './managed-secrets.ts'
 import { managedServersPath } from './managed-store.ts'
+import {
+  buildToolBaseline,
+  countBaselineTools,
+  diffToolChanges,
+  saveToolBaseline,
+  toolBaselinePath,
+  type ToolBaseline,
+} from './tool-baseline.ts'
+import {
+  emptyToolActivations,
+  recordActiveTools,
+  saveToolActivations,
+  toolActivationsPath,
+  type ToolActivations,
+} from './tool-activations.ts'
+import { isToolListCurrent } from './tool-authority.ts'
 import type { McpServerStatus, McpStatusPhase } from './upstream.ts'
 import type {
   McpCatalogEntryView,
+  McpConnectionTestResult,
   McpFiberPhase,
   McpPanelSnapshot,
   McpProbeView,
@@ -79,6 +99,7 @@ import type {
   PatchWriteResult,
   ProbeStarted,
   ReloadResult,
+  ToolBaselineAck,
 } from './wire.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -171,6 +192,14 @@ export interface McpPanelServiceConfig {
   managedRuntime?: ManagedMcpRuntime
   /** Absolute path to the plugin-owned server file. */
   managedFile?: string
+  /** Absolute path to the plugin-owned tool baseline file. */
+  toolBaselineFile?: string
+  /** Tool baseline loaded by the plugin entry at mount. */
+  toolBaseline?: ToolBaseline | null
+  /** Absolute path to the plugin-owned activation-time file. */
+  toolActivationsFile?: string
+  /** Activation times loaded by the plugin entry at mount. */
+  toolActivations?: ToolActivations
 }
 
 /** Defaults for direct (non-Loader) service construction. */
@@ -190,6 +219,10 @@ const DEFAULT_SERVICE_CONFIG: McpPanelServiceConfig = {
   catalog: [],
   disabledTools: {},
   managedFile: managedServersPath(),
+  toolBaselineFile: toolBaselinePath(),
+  toolBaseline: null,
+  toolActivationsFile: toolActivationsPath(),
+  toolActivations: emptyToolActivations(),
 }
 
 /**
@@ -255,6 +288,19 @@ function credentialRefsInValue(value: unknown, output: Set<string>): void {
   }
 }
 
+/** Literal env/header values from an editor draft, for diagnostic redaction. */
+function draftSecretValues(draft: Record<string, unknown>): string[] {
+  const values: string[] = []
+  for (const field of ['env', 'headers'] as const) {
+    const map = draft[field]
+    if (typeof map !== 'object' || map === null || Array.isArray(map)) continue
+    for (const value of Object.values(map as Record<string, unknown>)) {
+      if (typeof value === 'string' && value !== '') values.push(value)
+    }
+  }
+  return values
+}
+
 /** Credential refs still referenced by another managed or profile MCP row. */
 function credentialRefsStillUsed(
   ctx: Context,
@@ -308,6 +354,11 @@ export class McpPanelService extends TypertRemoteService {
    */
   private readonly probeStates = new Map<string, { state: 'reachable' | 'unreachable'; checkedAt: number }>()
   /**
+   * Last observed managed-connection liveness per server, used to retire a
+   * probe verdict when the row recovers from a non-connected phase.
+   */
+  private readonly managedConnected = new Map<string, boolean>()
+  /**
    * The panel's own probe log, newest last.
    *
    * Probe jobs are UNOWNED, so the registry lists them for every session; they
@@ -317,6 +368,20 @@ export class McpPanelService extends TypertRemoteService {
    * for this process, exactly like the job registry itself.
    */
   private readonly probeLog: McpProbeView[] = []
+  /** Last confirmed tool list; null until a baseline is recorded. */
+  private toolBaseline: ToolBaseline | null
+  /** First activation time per active tool; loaded at mount and persisted lazily. */
+  private toolActivations: ToolActivations
+  /** Serialize baseline writes so two confirmations cannot race. */
+  private baselineQueue: Promise<void> = Promise.resolve()
+  /** Serialize activation-time writes so an older snapshot cannot overwrite a newer map. */
+  private activationsQueue: Promise<void> = Promise.resolve()
+  /** True while the in-memory activation map has not been persisted yet. */
+  private activationsDirty = false
+  /** One activation writer at a time; it rewrites the latest map on new entries. */
+  private activationWriteInFlight = false
+  /** Coalesce tool-registry change notifications into one activation sweep. */
+  private activationSweepQueued = false
   /** Serialize managed configuration and lifecycle changes so namespace preflight cannot race. */
   private managedMutationQueue: Promise<void> = Promise.resolve()
 
@@ -333,6 +398,13 @@ private readonly trialCaller = createTrialCaller()
     super(ctx, 'mcpWorkbench')
     this.hiddenTools = config.disabledTools
     this.updateToolMask = config.updateToolMask
+    this.toolBaseline = config.toolBaseline ?? null
+    this.toolActivations = config.toolActivations ?? emptyToolActivations()
+    // Tools arrive asynchronously after the bridge connects. Recording on
+    // registry changes captures the real first-active moment even while the
+    // panel is closed; `status()` remains the fallback for already-registered
+    // tools (e.g. after a hot reload).
+    ctx.on('tools/change', () => { this.scheduleActivationSweep() })
     if (config.passiveProbeEnabled) {
       const timer = setInterval(() => { void this.runPassiveProbes() }, config.passiveProbeIntervalMs)
       // An armed probe timer must never hold the process open on its own.
@@ -373,6 +445,13 @@ private readonly trialCaller = createTrialCaller()
     }
     this.statuses.set(serverName, clean)
     this.observedAt.set(serverName, Date.now())
+    // A fresh upstream `connected` is newer evidence than any failed probe
+    // from the previous outage: retire that verdict so the row can compare
+    // tools again and the panel stops showing a stale red dot.
+    if (clean.phase === 'connected') {
+      this.clearProbeVerdict(serverName)
+      this.scheduleActivationSweep()
+    }
     if (clean.phase === 'connecting' && clean.attempt > 0) {
       const counted = this.countedAttempts.get(serverName) ?? 0
       if (clean.attempt > counted) {
@@ -388,8 +467,10 @@ private readonly trialCaller = createTrialCaller()
   }
 
   /**
-   * Assemble the current snapshot. Read-only: touches no configuration file
-   * and mutates no registry. Exported on the wire by the `mcpWorkbench/status`
+   * Assemble the current snapshot. Never touches configuration or mutates the
+   * tool registry; it may append first activation times to the plugin-owned
+   * activation store and retire stale probe verdicts when a managed row
+   * transitions to connected. Exported on the wire by the `mcpWorkbench/status`
    * invocation descriptor in `./wire.ts` (registered through the package's
    * `./typert` manifest) — no method decorator, so the built bundle stays
    * plain ESM.
@@ -418,6 +499,9 @@ private readonly trialCaller = createTrialCaller()
       const projected = projectManagedStatus(serverName, current)
       const mountFailed = typeof current === 'object' && current !== null
         && (current as Record<string, unknown>)['phase'] === 'failed'
+      const connected = projected?.phase === 'connected'
+      if (connected && this.managedConnected.get(serverName) !== true) this.clearProbeVerdict(serverName)
+      this.managedConnected.set(serverName, connected)
       if (projected !== undefined) {
         managedStatuses.set(serverName, projected)
         managedObservedAt.set(serverName, Date.now())
@@ -455,7 +539,7 @@ private readonly trialCaller = createTrialCaller()
       .map(schema => schema.name)
     const resourcesAvailable = this.ctx.get('mcpResources') !== undefined
       && RESOURCE_TOOL_NAMES.every(name => registeredResourceTools.includes(name))
-    return aggregateSnapshot({
+    const snapshot = aggregateSnapshot({
       rows,
       groups: markedGroups,
       facts: {
@@ -481,6 +565,174 @@ private readonly trialCaller = createTrialCaller()
       writeEnabled: this.config.managedRuntime !== undefined,
       catalog: this.config.catalog,
     })
+    const recorded = recordActiveTools(
+      this.toolActivations,
+      snapshot.servers
+        .filter(server => isToolListCurrent(server))
+        .flatMap(server => server.tools
+          .filter(tool => !tool.hidden)
+          .map(tool => ({ serverName: server.serverName, name: tool.name }))),
+      Date.now(),
+    )
+    if (recorded.changed) {
+      this.toolActivations = recorded.activations
+      this.persistToolActivations()
+    } else if (this.activationsDirty) {
+      // A previous write failed or was cut short; retry with the current map.
+      this.persistToolActivations()
+    }
+    return {
+      ...snapshot,
+      toolChanges: diffToolChanges(snapshot.servers, this.toolBaseline),
+      toolActivations: this.toolActivations.activations,
+    }
+  }
+
+  /** Persist activation times best-effort; a failed write keeps the in-memory map. */
+  private persistToolActivations(): void {
+    this.activationsDirty = true
+    if (this.activationWriteInFlight) return
+    this.activationWriteInFlight = true
+    const path = this.config.toolActivationsFile ?? toolActivationsPath()
+    const run = this.activationsQueue.then(async () => {
+      for (;;) {
+        const snapshot = this.toolActivations
+        await saveToolActivations(path, snapshot)
+        if (this.toolActivations === snapshot) {
+          this.activationsDirty = false
+          this.activationWriteInFlight = false
+          return
+        }
+      }
+    })
+    this.activationsQueue = run.then(() => undefined, () => undefined)
+    void run.catch(error => {
+      this.ctx.logger.warn('dsh-mcp-workbench: tool activation times could not be saved; will retry on the next snapshot: %s', error instanceof Error ? error.message : String(error))
+    }).finally(() => { this.activationWriteInFlight = false })
+  }
+
+  /** Queue one coalesced activation sweep; a tool batch emits many changes. */
+  private scheduleActivationSweep(): void {
+    if (this.activationSweepQueued) return
+    this.activationSweepQueued = true
+    queueMicrotask(() => {
+      this.activationSweepQueued = false
+      try {
+        this.status()
+      } catch {
+        // The registry or context can be torn down between the event and the
+        // microtask; there is nothing left to record then.
+      }
+    })
+  }
+
+  /**
+   * Capture tools that were already registered before this service mounted,
+   * called by the plugin entry AFTER the upstream `mcp/status` seed has been
+   * applied so stale tools on a down row are not recorded as active.
+   */
+  primeActivations(): void {
+    this.scheduleActivationSweep()
+  }
+
+  /**
+   * Confirm the current tool list as the new change-detection baseline.
+   * Writes are serialized; authoritative rows replace their saved list while
+   * disabled or unreachable rows keep their last-known tools.
+   */
+  async markToolsRead(): Promise<ToolBaselineAck> {
+    const run = this.baselineQueue.then(async () => {
+      const snapshot = this.status()
+      const next = buildToolBaseline(snapshot.servers, this.toolBaseline, Date.now())
+      await saveToolBaseline(this.config.toolBaselineFile ?? toolBaselinePath(), next)
+      this.toolBaseline = next
+      return { confirmedAt: next.confirmedAt, toolCount: countBaselineTools(next) }
+    })
+    this.baselineQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  /**
+   * Probe the editor's current draft through the official MCP host without
+   * saving or mounting it. Edit mode merges kept env/headers (including
+   * stored credential references) exactly like {@link saveManaged}; add mode
+   * uses the form values directly. Invalid input throws; probe/network
+   * failures return `{ ok: false, error }` so the editor can show them inline.
+   */
+  async testConnection(serverJson: string, existingId?: string): Promise<McpConnectionTestResult> {
+    const runtime = this.config.managedRuntime
+    if (runtime === undefined) throw new Error('Managed MCP runtime is unavailable')
+    let input: unknown
+    try { input = JSON.parse(serverJson) } catch { throw new Error('Server config must be valid JSON') }
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) throw new Error('Server config must be an object')
+    const validated = validateServerConfig(input)
+    if (!validated.ok) throw new Error(validated.issues.map(issue => issue.text).join('; '))
+    const managed = existingId === undefined ? undefined : runtime.list().find(record => record.id === existingId)
+    if (existingId !== undefined && managed === undefined) throw new Error(`Managed server not found: ${existingId}`)
+    if (managed?.credentialCleanupPending === true) {
+      throw new Error('This MCP server has credential cleanup pending; retry deleting it before editing')
+    }
+    let draft: Record<string, unknown>
+    if (managed !== undefined) {
+      draft = mergeServerConfig(managed.config, validated.config, configViewOf(managed.config, existingId ?? 'server'))
+    } else {
+      const candidate = { ...validated.config } as Record<string, unknown>
+      delete candidate['keepEnv']
+      delete candidate['keepHeaders']
+      const reconnect = {
+        ...(candidate['reconnectEnabled'] === false ? { enabled: false } : {}),
+        ...(typeof candidate['reconnectMaxAttempts'] === 'number' ? { maxAttempts: candidate['reconnectMaxAttempts'] } : {}),
+      }
+      delete candidate['reconnectEnabled']
+      delete candidate['reconnectMaxAttempts']
+      if (Object.keys(reconnect).length > 0) candidate['reconnect'] = reconnect
+      draft = candidate
+    }
+    // The save path rejects URL credentials; testing must not bypass that
+    // policy (and must not echo a password from a failed fetch).
+    if (typeof draft['url'] === 'string') assertNoUrlCredentials(draft['url'])
+    const secretValues = draftSecretValues(draft)
+    // Redact exact draft literals BEFORE the pattern sanitizer: sanitizeText
+    // rewrites e.g. `Authorization: ApiKey SECRET` to `Authorization: ***
+    // SECRET`, after which the full literal no longer matches.
+    const safeError = (message: string): string => sanitizeError(redactLiteralValues(message, secretValues))
+    const startedAt = Date.now()
+    try {
+      const result = await runtime.probeConfig(draft, this.config.probeTimeoutMs)
+      const payload = typeof result === 'object' && result !== null ? result as Record<string, unknown> : {}
+      const probeOk = payload['ok'] === true
+      const cleanupError = typeof payload['cleanupError'] === 'string' && payload['cleanupError'] !== ''
+        ? payload['cleanupError']
+        : null
+      const closeConfirmed = payload['closeConfirmed'] !== false
+      const ok = probeOk && closeConfirmed && cleanupError === null
+      const toolNames = Array.isArray(payload['toolNames']) ? payload['toolNames'] : null
+      const reportedCount = typeof payload['toolCount'] === 'number' && Number.isFinite(payload['toolCount'])
+        ? Math.max(0, Math.floor(payload['toolCount']))
+        : null
+      const truncated = ok && payload['truncated'] === true
+      const duration = typeof payload['durationMs'] === 'number' && Number.isFinite(payload['durationMs'])
+        ? Math.max(0, Math.round(payload['durationMs']))
+        : Date.now() - startedAt
+      const rawError = probeOk
+        ? (cleanupError ?? (closeConfirmed ? null : 'MCP connection cleanup was not confirmed'))
+        : (payload['message'] ?? payload['error'] ?? 'connection test failed')
+      return {
+        ok,
+        durationMs: duration,
+        toolCount: toolNames !== null ? toolNames.length : reportedCount,
+        truncated,
+        error: ok ? null : safeError(typeof rawError === 'string' && rawError !== '' ? rawError : 'connection test failed'),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        toolCount: null,
+        truncated: false,
+        error: safeError(error instanceof Error ? error.message : String(error)),
+      }
+    }
   }
 
   /**
@@ -511,6 +763,7 @@ private readonly trialCaller = createTrialCaller()
         this.probeLog.push(view)
         this.trimProbeLog()
         this.probeStates.set(serverName, { state: settlement.status === 'completed' ? 'reachable' : 'unreachable', checkedAt: now })
+        if (settlement.status === 'completed') this.scheduleActivationSweep()
       })
       return { jobId, note: 'Probe results are shown in the MCP settings panel.' }
     }
@@ -563,6 +816,7 @@ private readonly trialCaller = createTrialCaller()
         state: settlement.status === 'completed' ? 'reachable' : 'unreachable',
         checkedAt: settled.finishedAt ?? startedAt,
       })
+      if (settlement.status === 'completed') this.scheduleActivationSweep()
     })
     // A producer can settle before `start` even returns (a rejected fetch), in
     // which case the settle callback already wrote the finished record; only
@@ -655,6 +909,9 @@ private readonly trialCaller = createTrialCaller()
     // Live agents first: a model call admitted after this point already reads
     // the narrowed schema set. New agents pick it up in disable.ts.
     this.updateToolMask?.(hiddenToolNames(next))
+    // Unhiding a tool makes it active (and possibly records its first
+    // activation time) even before the panel asks for a fresh snapshot.
+    this.scheduleActivationSweep()
     const total = Object.values(next).reduce((sum, names) => sum + names.length, 0)
     return {
       serverName,
@@ -737,6 +994,7 @@ private readonly trialCaller = createTrialCaller()
     if (runtime === undefined) throw new Error('Managed MCP runtime is unavailable')
     const record = runtime.list().find(item => item.id === id)
     if (record === undefined) throw new Error(`Managed MCP server not found: ${id}`)
+    const serverName = serverNameOf(record.config, record.id)
     // Disconnect before removing credentials so an active MCP transport never
     // observes its own credentials disappearing during an in-flight call.
     await runtime.setEnabled(id, false)
@@ -750,6 +1008,10 @@ private readonly trialCaller = createTrialCaller()
       throw new Error(`Credential cleanup failed; the server is disconnected and retained so deletion can be retried: ${error instanceof Error ? error.message : String(error)}`)
     }
     await runtime.remove(id)
+    // The row is gone from runtime.list(), so no later status transition can
+    // clear its tracking state; drop stale probe facts and liveness here.
+    this.managedConnected.delete(serverName)
+    this.clearProbeVerdict(serverName)
     return true
     })
   }
@@ -984,10 +1246,8 @@ private readonly trialCaller = createTrialCaller()
     const managed = this.config.managedRuntime?.list().find(record => serverNameOf(record.config, record.id) === wanted)
     if (managed !== undefined) {
       await this.config.managedRuntime?.reload(managed.id)
-      this.probeStates.delete(wanted)
-      for (let index = this.probeLog.length - 1; index >= 0; index -= 1) {
-        if (this.probeLog[index]?.serverName === wanted) this.probeLog.splice(index, 1)
-      }
+      this.managedConnected.delete(wanted)
+      this.clearProbeVerdict(wanted)
       return { serverName: wanted, entryId: `managed:${managed.id}`, note: 'The managed connection was restarted through the official DSH MCP host.' }
     }
     for (const entry of this.ctx.loader.entries()) {
@@ -1004,12 +1264,7 @@ private readonly trialCaller = createTrialCaller()
       // describes the connection that was torn down. Dropping both keeps a
       // restarted-but-healthy row from wearing the old red dot, and lets the
       // panel probe it again instead of trusting a stale verdict.
-      this.probeStates.delete(wanted)
-      // In place: `probeLog` is a readonly binding, and a filtered copy would
-      // also break the running-placeholder bookkeeping.
-      for (let index = this.probeLog.length - 1; index >= 0; index -= 1) {
-        if (this.probeLog[index]?.serverName === wanted) this.probeLog.splice(index, 1)
-      }
+      this.clearProbeVerdict(wanted)
       return {
         serverName: wanted,
         entryId: entry.options.id,
@@ -1026,6 +1281,20 @@ private readonly trialCaller = createTrialCaller()
       return { disabled: entry.disabled, config: entry.options.config }
     }
     return undefined
+  }
+
+  /**
+   * Drop this process's probe verdict and probe-log rows for one server.
+   * Called whenever a new connection makes the old verdict describe a
+   * previous transport (restart or upstream recovery).
+   */
+  private clearProbeVerdict(serverName: string): void {
+    this.probeStates.delete(serverName)
+    // In place: `probeLog` is a readonly binding, and a filtered copy would
+    // also break the running-placeholder bookkeeping.
+    for (let index = this.probeLog.length - 1; index >= 0; index -= 1) {
+      if (this.probeLog[index]?.serverName === serverName) this.probeLog.splice(index, 1)
+    }
   }
 
   /**
@@ -1084,6 +1353,7 @@ private readonly trialCaller = createTrialCaller()
         if (target === undefined) continue
         const outcome = await probeJob(target, this.config.probeTimeoutMs).done
         this.probeStates.set(serverName, { state: outcome.status === 'completed' ? 'reachable' : 'unreachable', checkedAt: Date.now() })
+        if (outcome.status === 'completed') this.scheduleActivationSweep()
       }
     } finally {
       this.passiveRunning = false

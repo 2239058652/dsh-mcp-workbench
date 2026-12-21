@@ -43,6 +43,8 @@ function server(overrides: Partial<McpServerView> = {}): McpServerView {
 
 /** The console policy fields every snapshot literal carries. */
 const SNAPSHOT_BASE = {
+  toolChanges: { baselineConfirmedAt: null, added: [], removed: [] },
+  toolActivations: {},
   capabilities: { resources: { available: false }, prompts: { available: false } },
   trial: { enabled: true, timeoutMs: 120_000, maxResultChars: 60_000 },
   writeEnabled: true,

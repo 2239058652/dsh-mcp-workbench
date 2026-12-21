@@ -8,7 +8,9 @@ import { Modal } from './Modal.tsx'
 import { PanelBoundary } from './PanelBoundary.tsx'
 import { restartTargets } from './restart.ts'
 import { autoProbeTargets } from './auto-probe.ts'
+import { isToolListCurrent } from '../tool-authority.ts'
 import type {
+  McpConnectionTestResult,
   McpPanelSnapshot,
   McpProbeView,
   McpServerView,
@@ -17,6 +19,7 @@ import type {
   PatchWriteResult,
   ProbeStarted,
   ReloadResult,
+  ToolBaselineAck,
   ToolVisibilityResult,
 } from '../wire.ts'
 
@@ -24,6 +27,10 @@ import type {
 export interface McpPanelTabInjected {
   /** Read the current Host snapshot. */
   status: () => Promise<McpPanelSnapshot>
+  /** Confirm the current tool list as the change-detection baseline. */
+  markToolsRead: () => Promise<ToolBaselineAck>
+  /** Probe an unsaved editor draft through the official MCP host. */
+  testConnection: (serverJson: string, existingId?: string) => Promise<McpConnectionTestResult>
   /** Start a one-shot probe of one server (panel-only result). */
   probe: (serverName: string) => Promise<ProbeStarted>
   /** Render one CRUD operation as its patch fragment (no write). */
@@ -94,8 +101,19 @@ function formatProbeTime(view: McpProbeView): string {
   return view.finishedAt === null ? start : `${start}–${format(view.finishedAt)}`
 }
 
+/** Local date/time for activation and baseline timestamps. */
+function formatLocalTime(ms: number): string {
+  return new Date(ms).toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
 /** Render the MCP management console page. */
-export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveManaged, removeManaged, setManagedEnabled, t }: McpPanelTabProps): ReactNode {
+export function McpPanelTab({ status, markToolsRead, testConnection, probe, reloadServer, setToolHidden, saveManaged, removeManaged, setManagedEnabled, t }: McpPanelTabProps): ReactNode {
   const [request, setRequest] = useState(0)
   const [probeError, setProbeError] = useState<string | null>(null)
   /** Per-tool busy flags while a visibility change is in flight. */
@@ -105,20 +123,51 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
   const [managedBusy, setManagedBusy] = useState<Record<string, boolean>>({})
   /** Header refresh phase: idle, probing, or restarting the dead rows. */
   const [refreshPhase, setRefreshPhase] = useState<'idle' | 'probing' | 'restarting'>('idle')
-  /** Auxiliary dialog: the probe log or the capabilities sheet. */
-  const [dialog, setDialog] = useState<'probes' | 'about' | null>(null)
+  /** Auxiliary dialog: the probe log, tool overview, or capabilities sheet. */
+  const [dialog, setDialog] = useState<'probes' | 'about' | 'tools' | null>(null)
+  const [toolOverviewQuery, setToolOverviewQuery] = useState('')
+  /** Tool baseline confirmation state (auto-recorded on first open, then manual). */
+  const [baselineBusy, setBaselineBusy] = useState(false)
+  const [baselineError, setBaselineError] = useState<string | null>(null)
+  /** One-shot request to auto-record a first baseline for the overview currently opening. */
+  const [autoBaseline, setAutoBaseline] = useState(false)
   const [state, setState] = useState<ViewState>({ status: 'loading' })
   const [toolQueries, setToolQueries] = useState<Record<string, string>>({})
   /** Server whose detail dialog is open, by namespace. */
   const [selected, setSelected] = useState<string | null>(null)
   // CRUD editor state: null = closed; { view: null } = add mode.
   const [editor, setEditor] = useState<{ readonly entryId: string; readonly view: McpServerView['config'] } | { readonly entryId: ''; readonly view: null } | null>(null)
+  /** True while the editor's save/test request is in flight; locks modal dismissal. */
+  const [editorBusy, setEditorBusy] = useState(false)
   // Armed permanent deletion per managed server namespace.
   const [removeArm, setRemoveArm] = useState<string | null>(null)
   const [managedError, setManagedError] = useState<Record<string, string>>({})
 
   const reload = (): void => {
     setRequest(value => value + 1)
+  }
+
+  /**
+   * Record the current tool list as the baseline. Shared by the first-open
+   * auto-record and the footer button; a successful write is followed by a
+   * fresh snapshot so the modal immediately shows the new baseline time.
+   */
+  const confirmToolBaseline = (): void => {
+    if (baselineBusy) return
+    setAutoBaseline(false)
+    setBaselineBusy(true)
+    setBaselineError(null)
+    void Promise.resolve().then(() => markToolsRead()).then(
+      async () => {
+        try {
+          const snapshot = await status()
+          setState({ status: 'ready', snapshot })
+        } catch (failure: unknown) {
+          setBaselineError(messageOf(failure))
+        }
+      },
+      (failure: unknown) => { setBaselineError(messageOf(failure)) },
+    ).finally(() => { setBaselineBusy(false) })
   }
 
   useEffect(() => {
@@ -150,18 +199,55 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
    * is simply closed, for instance).
    */
   const autoProbed = useRef(false)
+  /** True between starting the open path's probes and reading their results back. */
+  const autoProbeInFlight = useRef(false)
   useEffect(() => {
     if (autoProbed.current || state.status !== 'ready') return
     autoProbed.current = true
     const targets = autoProbeTargets(state.snapshot.servers)
     if (targets.length === 0) return
+    autoProbeInFlight.current = true
     void Promise.allSettled(targets.map(serverName => Promise.resolve().then(() => probe(serverName))))
       .then(() => Promise.resolve().then(() => status()))
       .then(
-        (snapshot) => { setState({ status: 'ready', snapshot }) },
-        () => { /* the explicit Refresh reports probe failures; the open path stays quiet */ },
+        (snapshot) => {
+          autoProbeInFlight.current = false
+          setState({ status: 'ready', snapshot })
+        },
+        () => {
+          autoProbeInFlight.current = false
+          // The open path stays quiet, but a fresh snapshot lets a pending
+          // first baseline see the probe failure instead of stale tools.
+          reload()
+        },
       )
   }, [probe, state, status])
+
+  /**
+   * The first open of the tool overview establishes the baseline
+   * automatically, but only when every enabled server has an authoritative
+   * non-empty list: an empty registry can be a sync gap after reconnect (the
+   * refresh path itself treats probe-reachable-with-no-tools as broken), and
+   * a partial first baseline would later report a recovering server's
+   * existing tools as additions. A zero-tool or partially-connected snapshot
+   * leaves the baseline unset and the user can set it explicitly.
+   */
+  useEffect(() => {
+    if (dialog !== 'tools' || !autoBaseline || baselineBusy || state.status !== 'ready') return
+    if (state.snapshot.toolChanges.baselineConfirmedAt !== null) {
+      setAutoBaseline(false)
+      return
+    }
+    // Wait for the open-path probe and any explicit refresh: both can change
+    // whether a server's tools are authoritative, and a first baseline taken
+    // from a stale snapshot would be wrong.
+    if (autoProbeInFlight.current || refreshPhase !== 'idle') return
+    if (state.snapshot.probes.some(probeRow => probeRow.status === 'running')) return
+    const enabled = state.snapshot.servers.filter(row => row.enabled)
+    if (enabled.length === 0 || !enabled.every(row => isToolListCurrent(row))) return
+    if (!enabled.some(row => row.tools.length > 0)) return
+    confirmToolBaseline()
+  }, [autoBaseline, baselineBusy, dialog, refreshPhase, state])
 
   // Optional polling: the host suggests an interval through the snapshot
   // (0 = on demand only). Errors during polling keep the last good snapshot.
@@ -203,11 +289,17 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
     // probe made before shutdown is not evidence that a stopped server is up.
     if (!row.view.enabled) continue
     const activeProbe = probeByServer.get(row.view.serverName)
-    if (activeProbe !== undefined) {
-      livenessByServer.set(row.view.serverName, activeProbe.status === 'completed' ? 'reachable' : 'unreachable')
-      continue
-    }
-    if (row.view.probeState !== null) livenessByServer.set(row.view.serverName, row.view.probeState)
+    const candidate = activeProbe !== undefined
+      ? (activeProbe.status === 'completed' ? 'reachable' : 'unreachable')
+      : row.view.probeState
+    if (candidate === null) continue
+    // A reachable probe must not mask an upstream non-connected phase or a
+    // fiber that is not active yet (restart/transition windows). A failed
+    // probe is still useful evidence and is kept.
+    const unsettled = row.view.fiberPhase !== 'active'
+      || (row.view.phase !== 'connected' && row.view.phase !== 'unknown')
+    if (candidate === 'reachable' && unsettled) continue
+    livenessByServer.set(row.view.serverName, candidate)
   }
   const unreachableCount = [...livenessByServer.values()].filter(state => state === 'unreachable').length
   const reachableCount = livenessByServer.size - unreachableCount
@@ -266,6 +358,12 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
     void Promise.resolve().then(() => setToolHidden(serverName, bareName, hidden)).then(
       () => {
         setHiddenBusy(current => ({ ...current, [key]: false }))
+        // Visibility changed: refresh so the overview's activation time and
+        // active-change counts reflect the tool that just became active.
+        void Promise.resolve().then(() => status()).then(
+          (snapshot) => { setState({ status: 'ready', snapshot }) },
+          () => { /* the optimistic flip is already shown; the next refresh reconciles */ },
+        )
       },
       (failure: unknown) => {
         setHiddenBusy(current => ({ ...current, [key]: false }))
@@ -391,6 +489,80 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
     )
   }
 
+  // Tool overview projections: only tools currently effective for the model
+  // (live server, not hidden) are listed. Activation timestamps and the
+  // compact change list are filtered to tools that were actually active.
+  const toolActivations = model?.toolActivations ?? {}
+  const activationTimeOf = (serverName: string, toolName: string): number | null =>
+    toolActivations[serverName]?.[toolName] ?? null
+  const toolChanges = model?.toolChanges
+  const activeToolCount = (row: PresentedServerRow): number =>
+    row.view.tools.filter(tool => !tool.hidden).length
+  const activeServerViews = (model?.servers ?? []).filter(row => isToolListCurrent(row.view))
+  const activeToolKeys = new Set(activeServerViews.flatMap(row =>
+    row.view.tools.filter(tool => !tool.hidden).map(tool => trialKey(row.view.serverName, tool.name))))
+  // Added entries count only when the tool is active right now; a hidden or
+  // merely historical activation must not resurface in the active change list.
+  const toolOverviewAddedAll = (toolChanges?.added ?? []).filter(change =>
+    activeToolKeys.has(trialKey(change.serverName, change.name))
+    && activationTimeOf(change.serverName, change.name) !== null)
+  const toolOverviewRemovedAll = (toolChanges?.removed ?? [])
+    .filter(change => activationTimeOf(change.serverName, change.name) !== null)
+  const toolOverviewPending = toolOverviewAddedAll.length + toolOverviewRemovedAll.length
+  const toolOverviewTotal = activeServerViews.reduce((sum, row) => sum + activeToolCount(row), 0)
+  const toolOverviewEmpty = toolOverviewTotal === 0
+  const toolOverviewHidden = (model?.servers ?? []).reduce(
+    (sum, row) => sum + row.view.tools.filter(tool => tool.hidden).length,
+    0,
+  )
+  const toolOverviewOtherServers = (model?.servers ?? [])
+    .filter(row => !isToolListCurrent(row.view) || activeToolCount(row) === 0).length
+  const baselineTime = toolChanges?.baselineConfirmedAt == null
+    ? null
+    : formatLocalTime(toolChanges.baselineConfirmedAt)
+  const addedToolKeys = new Set(toolOverviewAddedAll.map(change => trialKey(change.serverName, change.name)))
+  const overviewNeedle = toolOverviewQuery.trim().toLocaleLowerCase()
+  const overviewMatches = (serverName: string, name: string, description: string): boolean =>
+    overviewNeedle === ''
+    || serverName.toLocaleLowerCase().includes(overviewNeedle)
+    || name.toLocaleLowerCase().includes(overviewNeedle)
+    || description.toLocaleLowerCase().includes(overviewNeedle)
+  const toolOverviewAdded = toolOverviewAddedAll.filter(change =>
+    overviewMatches(change.serverName, change.name, change.description))
+  const toolOverviewRemoved = toolOverviewRemovedAll.filter(change =>
+    overviewMatches(change.serverName, change.name, change.description))
+  const toolOverviewGroups = activeServerViews.map(row => {
+    const activeTools = row.view.tools.filter(tool => !tool.hidden)
+    const serverMatches = overviewNeedle !== ''
+      && row.view.serverName.toLocaleLowerCase().includes(overviewNeedle)
+    const tools = activeTools.filter(tool =>
+      overviewNeedle === ''
+      || serverMatches
+      || overviewMatches(row.view.serverName, tool.name, tool.description))
+    return { row, tools, activeCount: activeTools.length }
+  }).filter(group => group.activeCount > 0).filter(group =>
+    overviewNeedle === ''
+    || group.tools.length > 0
+    || group.row.view.serverName.toLocaleLowerCase().includes(overviewNeedle))
+  const overviewNotes: string[] = []
+  if (toolOverviewHidden > 0) {
+    overviewNotes.push(t('toolOverviewHiddenNote').replace('{hidden}', String(toolOverviewHidden)))
+  }
+  if (toolOverviewOtherServers > 0) {
+    overviewNotes.push(t('toolOverviewOtherServersNote').replace('{servers}', String(toolOverviewOtherServers)))
+  }
+  const overviewFootnote = overviewNotes.length === 0
+    ? t('toolOverviewOnlyActiveNote')
+    : t('toolOverviewFootnotes').replace('{notes}', overviewNotes.join(t('toolOverviewNoteSeparator')))
+  const overviewChangesText = baselineTime === null
+    ? (baselineBusy ? t('toolBaselineRecording') : t('toolBaselineUnset'))
+    : toolOverviewPending === 0
+      ? t('toolBaselineNone').replace('{time}', baselineTime)
+      : t('toolBaselineSummary')
+        .replace('{time}', baselineTime)
+        .replace('{added}', String(toolOverviewAddedAll.length))
+        .replace('{removed}', String(toolOverviewRemovedAll.length))
+
   const toggleManagedServer = (id: string, enabled: boolean): void => {
     setManagedBusy(current => ({ ...current, [id]: true }))
     setManagedError(current => ({ ...current, [id]: '' }))
@@ -425,6 +597,25 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
       <header className="dmcp-page-head">
         <h2 className="dmcp-page-title">{t('servers')}</h2>
         <div className="dmcp-head-actions">
+          <button
+            type="button"
+            className="dmcp-action"
+            onClick={() => {
+              setToolOverviewQuery('')
+              setBaselineError(null)
+              setAutoBaseline(true)
+              setDialog('tools')
+            }}
+            title={t('toolOverviewHint')}
+          >
+            {t('toolOverview')}
+            {toolOverviewAddedAll.length > 0
+              ? <span className="dmcp-change-count" data-kind="added">+{toolOverviewAddedAll.length}</span>
+              : null}
+            {toolOverviewRemovedAll.length > 0
+              ? <span className="dmcp-change-count" data-kind="removed">-{toolOverviewRemovedAll.length}</span>
+              : null}
+          </button>
           <button type="button" className="dmcp-action" onClick={refreshAll} disabled={refreshPhase !== 'idle' || state.status !== 'ready'} title={t('refreshHint')}>
             {refreshPhase === 'restarting' ? t('reloading') : refreshPhase === 'probing' ? t('refreshing') : t('refresh')}
           </button>
@@ -434,7 +625,7 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
           <button type="button" className="dmcp-action" onClick={() => { setDialog('about') }}>
             {t('about')}
           </button>
-          <button type="button" className="dmcp-action dmcp-primary" onClick={() => { setEditor({ entryId: '', view: null }) }}>
+          <button type="button" className="dmcp-action dmcp-primary" onClick={() => { setEditorBusy(false); setEditor({ entryId: '', view: null }) }}>
             {t('addServer')}
           </button>
         </div>
@@ -523,6 +714,7 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
                       onClick={() => {
                         if (row.view.config === null) return
                         setSelected(null)
+                        setEditorBusy(false)
                         setEditor({ entryId: managedId, view: row.view.config })
                       }}
                     >{t('editServer')}</button>
@@ -593,6 +785,150 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
         </Modal>
       ) : null}
 
+      {dialog === 'tools' && model !== undefined ? (
+        <Modal
+          title={t('toolOverview')}
+          closeLabel={t('cancel')}
+          onClose={() => { setAutoBaseline(false); setDialog(null) }}
+          width={880}
+          footer={(
+            <div className="dmcp-editor-actions">
+              <button type="button" className="dmcp-action" onClick={() => { setAutoBaseline(false); setDialog(null) }}>{t('cancel')}</button>
+              <button
+                type="button"
+                className="dmcp-action dmcp-primary"
+                disabled={baselineBusy}
+                onClick={confirmToolBaseline}
+              >
+                {baselineBusy ? t('baselineSaving') : baselineTime === null ? t('setToolBaseline') : t('markToolsRead')}
+              </button>
+            </div>
+          )}
+        >
+          <div className="dmcp-tools-overview">
+            <div className="dmcp-tools-overview-top">
+              <input
+                type="search"
+                className="dmcp-tool-filter dmcp-tools-overview-search"
+                value={toolOverviewQuery}
+                placeholder={t('toolOverviewSearch')}
+                aria-label={t('toolOverviewSearch')}
+                onChange={(event) => {
+                  const value = event.currentTarget.value
+                  setToolOverviewQuery(value)
+                }}
+              />
+              <span className="dmcp-tools-overview-count">
+                {t('toolOverviewSummary').replace('{active}', String(toolOverviewTotal))}
+              </span>
+            </div>
+            {baselineError !== null ? (
+              <p className="dmcp-error-text" role="alert">{t('baselineFailed').replace('{message}', baselineError)}</p>
+            ) : null}
+            <p className="dmcp-hint">{overviewChangesText}</p>
+
+            {toolOverviewAdded.length + toolOverviewRemoved.length > 0 ? (
+              <section className="dmcp-tool-changes">
+                <h4 className="dmcp-section-title">{t('toolChangesTitle')}</h4>
+                <ul className="dmcp-tool-change-list">
+                  {toolOverviewAdded.map(change => {
+                    const activatedAt = activationTimeOf(change.serverName, change.name)
+                    return (
+                      <li key={`added:${trialKey(change.serverName, change.name)}`} className="dmcp-tool-change">
+                        <div className="dmcp-tool-change-head">
+                          <Badge tone="ok" label={t('toolAdded')} />
+                          <code className="dmcp-tool-name">{change.name}</code>
+                          <span className="dmcp-tool-change-server">{change.serverName}</span>
+                          <span className="dmcp-tool-activated">
+                            {activatedAt === null
+                              ? t('toolActivationUnknown')
+                              : t('toolActivatedAt').replace('{time}', formatLocalTime(activatedAt))}
+                          </span>
+                        </div>
+                      </li>
+                    )
+                  })}
+                  {toolOverviewRemoved.map(change => {
+                    const activatedAt = activationTimeOf(change.serverName, change.name)
+                    return (
+                      <li
+                        key={`removed:${trialKey(change.serverName, change.name)}`}
+                        className="dmcp-tool-change"
+                        data-removed="true"
+                      >
+                        <div className="dmcp-tool-change-head">
+                          <Badge tone="warn" label={t('toolRemoved')} />
+                          <code className="dmcp-tool-name">{change.name}</code>
+                          <span className="dmcp-tool-change-server">{change.serverName}</span>
+                          <span className="dmcp-tool-activated">
+                            {activatedAt === null
+                              ? t('toolActivationUnknown')
+                              : t('toolActivatedAt').replace('{time}', formatLocalTime(activatedAt))}
+                          </span>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </section>
+            ) : null}
+
+            <section className="dmcp-tool-groups">
+              <h4 className="dmcp-section-title">{t('currentTools')}</h4>
+              {toolOverviewEmpty && overviewNeedle === '' ? (
+                <p className="dmcp-status">{t('toolOverviewEmpty')}</p>
+              ) : toolOverviewGroups.length === 0 ? (
+                <p className="dmcp-status">{t('toolOverviewNoMatch')}</p>
+              ) : (
+                <div className="dmcp-tool-groups-list">
+                  {toolOverviewGroups.map(({ row, tools, activeCount }) => (
+                    <section key={row.view.serverName} className="dmcp-tool-group">
+                      <header className="dmcp-tool-group-head">
+                        <div className="dmcp-tool-group-ident">
+                          <code className="dmcp-tool-group-name">{row.view.serverName}</code>
+                          <span className="dmcp-tool-group-count">
+                            {t('toolCountLabel').replace('{count}', String(activeCount))}
+                          </span>
+                        </div>
+                      </header>
+                      {tools.length === 0 ? (
+                        <p className="dmcp-status">{t('toolOverviewNoMatch')}</p>
+                      ) : (
+                        <ul className="dmcp-tools">
+                          {tools.map(tool => {
+                            const isAdded = addedToolKeys.has(trialKey(row.view.serverName, tool.name))
+                            const activatedAt = activationTimeOf(row.view.serverName, tool.name)
+                            return (
+                              <li key={tool.name} className="dmcp-tool">
+                                <div className="dmcp-tool-row">
+                                  <code className="dmcp-tool-name">{tool.name}</code>
+                                  <span className="dmcp-tool-badges">
+                                    {isAdded ? <Badge tone="ok" label={t('toolAdded')} /> : null}
+                                    <span className="dmcp-tool-activated">
+                                      {activatedAt === null
+                                        ? t('toolActivationUnknown')
+                                        : t('toolActivatedAt').replace('{time}', formatLocalTime(activatedAt))}
+                                    </span>
+                                  </span>
+                                </div>
+                                {tool.description !== '' ? (
+                                  <span className="dmcp-tool-description" title={tool.description}>{tool.description}</span>
+                                ) : null}
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      )}
+                    </section>
+                  ))}
+                </div>
+              )}
+            </section>
+            <p className="dmcp-hint">{overviewFootnote}</p>
+          </div>
+        </Modal>
+      ) : null}
+
       {selectedRow !== undefined ? (
         <Modal
           title={selectedRow.view.serverName}
@@ -634,7 +970,8 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
         <Modal
           title={editor.view === null ? t('editorTitleAdd') : t('editorTitleEdit').replace('{name}', editor.view.serverName)}
           closeLabel={t('cancel')}
-          onClose={() => { setEditor(null); reload() }}
+          closeDisabled={editorBusy}
+          onClose={() => { setEditor(null); setEditorBusy(false); reload() }}
           width={720}
         >
           <ServerEditor
@@ -642,9 +979,10 @@ export function McpPanelTab({ status, probe, reloadServer, setToolHidden, saveMa
             view={editor.view}
             entryId={editor.entryId}
             writeEnabled={model?.writeEnabled ?? false}
-            actions={{ saveManaged }}
-            onClose={() => { setEditor(null); reload() }}
+            actions={{ saveManaged, testConnection }}
+            onClose={() => { setEditor(null); setEditorBusy(false); reload() }}
             onWritten={() => { reload() }}
+            onBusyChange={setEditorBusy}
           />
         </Modal>
       ) : null}

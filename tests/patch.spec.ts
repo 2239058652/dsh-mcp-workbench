@@ -189,6 +189,95 @@ describe('mergeServerConfig', () => {
     )
     expect(merged['env']).toEqual({ KEEP: 'edited' })
   })
+
+  it('keeps nested reconnect settings that the editor left unchanged', () => {
+    const stdioView: McpServerConfigView = {
+      ...view,
+      transport: 'stdio',
+      url: null,
+      command: 'node',
+      args: ['old'],
+      cwd: '/tmp/old',
+      envKeys: [],
+      headerKeys: [],
+      toolCallTimeoutMs: 5_000,
+      failOnStartupError: true,
+      reconnectEnabled: false,
+      reconnectMaxAttempts: 3,
+    }
+    const merged = mergeServerConfig(
+      {
+        serverName: 'x',
+        transport: 'stdio',
+        command: 'node',
+        args: ['old'],
+        cwd: '/tmp/old',
+        toolCallTimeoutMs: 5_000,
+        failOnStartupError: true,
+        reconnect: { enabled: false, maxAttempts: 3 },
+      },
+      {
+        serverName: 'x',
+        transport: 'stdio',
+        command: 'node',
+        args: ['old'],
+        cwd: '/tmp/old',
+        toolCallTimeoutMs: 5_000,
+        failOnStartupError: true,
+        reconnectEnabled: false,
+        reconnectMaxAttempts: 3,
+      },
+      stdioView,
+    )
+    expect(merged).toMatchObject({
+      args: ['old'],
+      cwd: '/tmp/old',
+      toolCallTimeoutMs: 5_000,
+      failOnStartupError: true,
+      reconnect: { enabled: false, maxAttempts: 3 },
+    })
+  })
+
+  it('lets the editor clear optional fields and re-enable reconnect', () => {
+    const stdioView: McpServerConfigView = {
+      ...view,
+      transport: 'stdio',
+      url: null,
+      command: 'node',
+      args: ['old'],
+      cwd: '/tmp/old',
+      envKeys: [],
+      headerKeys: [],
+      toolCallTimeoutMs: 5_000,
+      failOnStartupError: true,
+      reconnectEnabled: false,
+      reconnectMaxAttempts: 3,
+    }
+    const raw = {
+      serverName: 'x',
+      transport: 'stdio',
+      command: 'node',
+      args: ['old'],
+      cwd: '/tmp/old',
+      toolCallTimeoutMs: 5_000,
+      failOnStartupError: true,
+      reconnect: { enabled: false, maxAttempts: 3 },
+    }
+    const cleared = mergeServerConfig(raw, { serverName: 'x', transport: 'stdio', command: 'node' }, stdioView)
+    expect(cleared).toEqual({ serverName: 'x', transport: 'stdio', command: 'node', args: [], env: {} })
+    expect(cleared['cwd']).toBeUndefined()
+    expect(cleared['toolCallTimeoutMs']).toBeUndefined()
+    expect(cleared['failOnStartupError']).toBeUndefined()
+    expect(cleared['reconnect']).toBeUndefined()
+
+    const reenabled = mergeServerConfig(raw, {
+      serverName: 'x',
+      transport: 'stdio',
+      command: 'node',
+      reconnectEnabled: true,
+    }, stdioView)
+    expect(reenabled['reconnect']).toEqual({ enabled: true })
+  })
 })
 
 describe('resolvePatchOp + entry ids', () => {

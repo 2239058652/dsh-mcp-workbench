@@ -2,7 +2,7 @@
 
 import { useState, type ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { McpServerConfigView } from '../wire.ts'
+import type { McpConnectionTestResult, McpServerConfigView } from '../wire.ts'
 import { isAbsoluteHttpUrl, normalizeUrl } from './url.ts'
 
 /** One editable key/value row of env or headers. */
@@ -16,6 +16,8 @@ interface MapRow {
 /** Editor callbacks supplied by the tab. */
 export interface ServerEditorActions {
   saveManaged: (serverJson: string, existingId?: string) => Promise<{ id: string; serverName: string }>
+  /** Probe the current draft without saving it. */
+  testConnection: (serverJson: string, existingId?: string) => Promise<McpConnectionTestResult>
 }
 
 /** Editor props: an existing row's sanitized view, or null for add mode. */
@@ -30,12 +32,14 @@ export interface ServerEditorProps {
   actions: ServerEditorActions
   onClose: () => void
   onWritten: () => void
+  /** Lets the parent lock modal dismissal while a request is in flight. */
+  onBusyChange?: (busy: boolean) => void
 }
 
 let rowCounter = 0
 
 /** Render the CRUD editor. */
-export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose, onWritten }: ServerEditorProps): ReactNode {
+export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose, onWritten, onBusyChange }: ServerEditorProps): ReactNode {
   const isEdit = view !== null
   const [serverName, setServerName] = useState(view?.serverName ?? '')
   const [transport, setTransport] = useState<'stdio' | 'streamable-http'>(view?.transport === 'streamable-http' ? 'streamable-http' : 'stdio')
@@ -50,6 +54,7 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
   const [envRows, setEnvRows] = useState<MapRow[]>(() => initialRows(view?.envKeys ?? []))
   const [headerRows, setHeaderRows] = useState<MapRow[]>(() => initialRows(view?.headerKeys ?? []))
   const [busy, setBusy] = useState(false)
+  const [testing, setTesting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -107,24 +112,58 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
   const doSave = (): void => {
     reset()
     setBusy(true)
+    onBusyChange?.(true)
     void Promise.resolve().then(() => actions.saveManaged(JSON.stringify(buildOp()), isEdit ? entryId : undefined)).then(
       () => {
         setBusy(false)
+        onBusyChange?.(false)
         setNotice(t('writeDone').replace('{file}', 'mcp-workbench/servers.json'))
         onWritten()
         onClose()
       },
       (failure: unknown) => {
         setBusy(false)
+        onBusyChange?.(false)
         setError(t('writeFailed').replace('{message}', messageOf(failure)))
       },
     )
   }
 
+  /** Probe the current form through the official host; nothing is persisted. */
+  const doTest = (): void => {
+    reset()
+    setTesting(true)
+    onBusyChange?.(true)
+    void Promise.resolve()
+      .then(() => actions.testConnection(JSON.stringify(buildOp()), isEdit ? entryId : undefined))
+      .then(
+        (result) => {
+          setTesting(false)
+          onBusyChange?.(false)
+          if (!result.ok) {
+            setError(t('testConnectionFailed').replace('{message}', result.error ?? t('none')))
+            return
+          }
+          const ms = String(result.durationMs)
+          setNotice(result.toolCount === null
+            ? t('testConnectionSuccessNoTools').replace('{ms}', ms)
+            : t('testConnectionSuccess')
+              .replace('{ms}', ms)
+              .replace('{tools}', t(result.truncated ? 'testConnectionToolsTruncated' : 'testConnectionTools')
+                .replace('{count}', String(result.toolCount))))
+        },
+        (failure: unknown) => {
+          setTesting(false)
+          onBusyChange?.(false)
+          setError(t('testConnectionFailed').replace('{message}', messageOf(failure)))
+        },
+      )
+  }
+
   return (
     <div className="dmcp-editor" data-mcp-editor={isEdit ? entryId : 'new'}>
       <h4 className="dmcp-heading">{isEdit ? t('editorTitleEdit').replace('{name}', view?.serverName ?? '') : t('editorTitleAdd')}</h4>
-      <div className="dmcp-form">
+      <fieldset className="dmcp-form" disabled={busy || testing}>
         <label className="dmcp-field">
           <span>{t('fieldServerName')}</span>
           <input type="text" value={serverName} onChange={(event) => { setServerName(event.currentTarget.value) }} pattern="[A-Za-z0-9_-]{1,32}" title="Use 1–32 ASCII letters, digits, hyphens, or underscores" />
@@ -186,18 +225,26 @@ export function ServerEditor({ t, view, entryId, writeEnabled, actions, onClose,
           <span>{t('fieldReconnectMaxAttempts')}</span>
           <input type="number" min={1} value={reconnectAttempts} onChange={(event) => { setReconnectAttempts(event.currentTarget.value) }} />
         </label>
-      </div>
+      </fieldset>
 
       <div className="dmcp-editor-actions">
         <button
           type="button"
+          className="dmcp-action"
+          onClick={doTest}
+          disabled={busy || testing || !writeEnabled || !complete}
+        >
+          {testing ? t('testingConnection') : t('testConnection')}
+        </button>
+        <button
+          type="button"
           className="dmcp-action dmcp-primary"
           onClick={doSave}
-          disabled={busy || !writeEnabled || !complete}
+          disabled={busy || testing || !writeEnabled || !complete}
         >
           {busy ? t('saving') : t('writeToProfile')}
         </button>
-        <button type="button" className="dmcp-action" onClick={onClose} disabled={busy}>{t('cancel')}</button>
+        <button type="button" className="dmcp-action" onClick={onClose} disabled={busy || testing}>{t('cancel')}</button>
       </div>
 
       {!complete ? <p className="dmcp-hint">{t('requiredMissing')}</p> : null}

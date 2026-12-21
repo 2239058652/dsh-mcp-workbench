@@ -187,6 +187,8 @@ describe('aggregateSnapshot', () => {
       patchFile: null,
       refreshIntervalMs: 0,
       servers: [],
+      toolChanges: { baselineConfirmedAt: null, added: [], removed: [] },
+      toolActivations: {},
       probes: [],
       capabilities: CONSOLE_INPUT.capabilities,
       trial: CONSOLE_INPUT.trial,

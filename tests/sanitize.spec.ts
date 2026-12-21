@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { sanitizeError, sanitizeText, sanitizeUrl } from '../src/sanitize.ts'
+import { redactLiteralValues, sanitizeError, sanitizeText, sanitizeUrl } from '../src/sanitize.ts'
 
 describe('sanitizeUrl', () => {
   it('redacts credential query values and keeps benign pairs', () => {
@@ -91,6 +91,25 @@ describe('sanitizeText', () => {
   it('redacts bare JWTs anywhere in the text', () => {
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
     expect(sanitizeText(`jwt=${jwt}`)).not.toContain('eyJhbGci')
+  })
+
+  it('redacts URL userinfo and unquoted Basic credentials in error text', () => {
+    expect(sanitizeText('Request cannot be constructed from a URL that includes credentials: http://alice:SUPERSECRET@127.0.0.1:1/mcp'))
+      .not.toContain('SUPERSECRET')
+    expect(sanitizeText('Authorization: Basic Zm9vOmJhcg== failed')).not.toContain('Zm9vOmJhcg==')
+  })
+
+  it('redacts explicit literal values and their encoded forms', () => {
+    const result = redactLiteralValues(
+      'bad SECRET-TOKEN-123 or SECRET%20TOKEN%2F123 or bad\\nvalue',
+      ['SECRET-TOKEN-123', 'SECRET TOKEN/123', 'bad\nvalue'],
+    )
+    expect(result).not.toContain('SECRET-TOKEN-123')
+    expect(result).not.toContain('SECRET%20TOKEN%2F123')
+    expect(result).not.toContain('bad\\nvalue')
+    expect(result).toContain('***')
+    // A lone surrogate cannot be URI-encoded; redaction must not throw.
+    expect(() => redactLiteralValues('x a\uD800b y', ['a\uD800b'])).not.toThrow()
   })
 
   it('keeps benign prose intact', () => {

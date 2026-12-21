@@ -132,7 +132,12 @@ function pipelineExecutor(ctx: Context): import('@deepseek-ai/dsh-tools').ToolEx
  * @param config - raw plugin config.
  * @returns the mounted harness.
  */
-export async function mountHarness(entries: FakeEntry[] = [], config: Record<string, unknown> = {}, jobs?: unknown): Promise<Harness> {
+export async function mountHarness(
+  entries: FakeEntry[] = [],
+  config: Record<string, unknown> = {},
+  jobs?: unknown,
+  setup?: (ctx: Context) => void,
+): Promise<Harness> {
   const ctx = new Context()
   ctx.provide('mcpClientHost', {
     validate: (config: Record<string, unknown>) => config,
@@ -154,6 +159,7 @@ export async function mountHarness(entries: FakeEntry[] = [], config: Record<str
       for (const entry of entries) yield entry
     },
   } as never)
+  setup?.(ctx)
   const plugin = await import('../src/index.ts')
   await ctx.plugin(plugin as unknown as import('@deepseek-ai/cordis').Plugin, config)
   const service = ctx.get('mcpWorkbench') as McpPanelService

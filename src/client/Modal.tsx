@@ -16,6 +16,8 @@ export interface ModalProps {
   footer?: ReactNode
   /** Width hint in pixels (defaults to the sheet's 720). */
   width?: number
+  /** Block X / Esc / backdrop dismissal while an operation is in flight. */
+  closeDisabled?: boolean
 }
 
 /**
@@ -24,13 +26,17 @@ export interface ModalProps {
  * @param props - title, close handler, content.
  * @returns the overlay + panel.
  */
-export function Modal({ title, closeLabel, onClose, children, footer, width }: ModalProps): ReactNode {
+export function Modal({ title, closeLabel, onClose, children, footer, width, closeDisabled = false }: ModalProps): ReactNode {
   const panel = useRef<HTMLDivElement | null>(null)
   // Callers pass an inline arrow for `onClose`, so its identity changes on
   // every render. Keeping it in a ref lets the listeners stay mounted for the
   // dialog's whole life instead of being torn down and re-attached per render.
   const close = useRef(onClose)
   close.current = onClose
+  // Read through a ref so the mount-only key listener sees the latest lock
+  // without being torn down and reattached on every render.
+  const locked = useRef(closeDisabled)
+  locked.current = closeDisabled
 
   // Mount only: take focus once. Re-running this on every render (the old
   // `[onClose]` dependency) pulled focus back to the panel while the user was
@@ -38,7 +44,7 @@ export function Modal({ title, closeLabel, onClose, children, footer, width }: M
   useEffect(() => {
     panel.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') close.current()
+      if (event.key === 'Escape' && !locked.current) close.current()
     }
     document.addEventListener('keydown', onKey)
     return () => { document.removeEventListener('keydown', onKey) }
@@ -47,7 +53,7 @@ export function Modal({ title, closeLabel, onClose, children, footer, width }: M
   return (
     <div
       className="dmcp-backdrop"
-      onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}
+      onMouseDown={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose() }}
     >
       <div
         className="dmcp-modal"
@@ -60,7 +66,14 @@ export function Modal({ title, closeLabel, onClose, children, footer, width }: M
       >
         <header className="dmcp-modal-head">
           <h3 className="dmcp-modal-title">{title}</h3>
-          <button type="button" className="dmcp-iconbtn" aria-label={closeLabel} title={closeLabel} onClick={onClose}>
+          <button
+            type="button"
+            className="dmcp-iconbtn"
+            aria-label={closeLabel}
+            title={closeLabel}
+            disabled={closeDisabled}
+            onClick={onClose}
+          >
             ×
           </button>
         </header>

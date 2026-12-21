@@ -314,6 +314,25 @@ describe('probe memory', () => {
       globalThis.fetch = originalFetch
     }
   })
+
+  it('retires a failed probe when upstream reports the row connected again', async () => {
+    const jobs = fakeJobs({ runSpec: true })
+    const harness = await mountHarness([mcpRow('mcp-web', HTTP_CONFIG)], {}, jobs as never)
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (() => Promise.reject(new Error('connection refused'))) as never
+    try {
+      await harness.service.probe('web')
+      await settleProbe(harness, 'web')
+      expect(harness.service.status().servers[0]!.probeState).toBe('unreachable')
+      harness.service.observe({ serverName: 'web', phase: 'connected', attempt: 0, maxAttempts: 5, toolCount: 1 })
+      const after = harness.service.status()
+      expect(after.servers[0]!.phase).toBe('connected')
+      expect(after.servers[0]!.probeState).toBeNull()
+      expect(after.probes.some(view => view.serverName === 'web')).toBe(false)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
 })
 
 describe('config bounds', () => {

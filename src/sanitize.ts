@@ -41,6 +41,9 @@ const ENV_VAR_CREDENTIAL = /\b[A-Za-z0-9_]*(?:TOKEN|API[_-]?KEY|SECRET|PASSWORD|
 /** Bearer tokens, including the `Bearer ` keyword and the token itself. */
 const BEARER = /(bearer)\s+[A-Za-z0-9._~+/=-]+/giu
 
+/** `Authorization: Basic <base64>` / `Authorization: Token <value>` lines. */
+const BASIC_AUTH = /(\b(?:authorization|proxy-authorization)\s*[:=]\s*)(?:basic|token)\s+[^\s,;)\]}]+/giu
+
 /** Quoted JSON-ish `"token": "value"` pairs in arbitrary text. */
 const QUOTED_CREDENTIAL = new RegExp(`(["'](?:access[_-]?token|api[_-]?key|client[_-]?secret|secret|token)["']\\s*[:=]\\s*["'])[^"']*(["'])`, 'giu')
 
@@ -84,7 +87,9 @@ export function sanitizeUrl(url: string): string {
  */
 export function sanitizeText(text: string): string {
   return text
+    .replace(USERINFO, '$1***@')
     .replace(BEARER, `$1 ${REDACTED}`)
+    .replace(BASIC_AUTH, `$1${REDACTED}`)
     .replace(HEADER_CREDENTIAL_QUOTED, `$1${REDACTED}$2`)
     .replace(HEADER_CREDENTIAL_BARE, `$1${REDACTED}`)
     .replace(ENV_VAR_CREDENTIAL, value => {
@@ -95,6 +100,34 @@ export function sanitizeText(text: string): string {
     .replace(QUERY_CREDENTIAL, `$1${REDACTED}`)
     .replace(FRAGMENT_CREDENTIAL, `$1${REDACTED}`)
     .replace(JWT, REDACTED)
+}
+
+/**
+ * Redact exact literal values (and their URL-encoded / JSON-escaped forms)
+ * from free text, longest match first. Used for editor-draft header/env values
+ * that the official probe's credential binding does not know about.
+ */
+export function redactLiteralValues(text: string, values: Iterable<string>): string {
+  const candidates = new Set<string>()
+  for (const value of values) {
+    if (typeof value !== 'string' || value.length < 3) continue
+    candidates.add(value)
+    let encoded: string
+    try {
+      encoded = encodeURIComponent(value)
+    } catch {
+      // A lone surrogate cannot be percent-encoded; the raw form still covers it.
+      encoded = value
+    }
+    if (encoded !== value && encoded.length >= 3) candidates.add(encoded)
+    const escaped = JSON.stringify(value).slice(1, -1)
+    if (escaped !== value && escaped.length >= 3) candidates.add(escaped)
+  }
+  let result = text
+  for (const candidate of [...candidates].sort((left, right) => right.length - left.length)) {
+    result = result.split(candidate).join(REDACTED)
+  }
+  return result
 }
 
 /**

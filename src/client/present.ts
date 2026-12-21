@@ -77,6 +77,10 @@ export interface PresentedMcpPanel {
   readonly patchFile: string | null
   /** Suggested refresh interval in ms (`0` = on demand only). */
   readonly refreshIntervalMs: number
+  /** Current tools compared with the last confirmed baseline. */
+  readonly toolChanges: McpPanelSnapshot['toolChanges']
+  /** First activation time per tool. */
+  readonly toolActivations: McpPanelSnapshot['toolActivations']
   /** Resources/Prompts availability (feature-detected upstream catalog seam). */
   readonly capabilities: McpPanelSnapshot['capabilities']
   /** Trial console policy and limits. */
@@ -185,6 +189,8 @@ export function presentMcpPanel(snapshot: McpPanelSnapshot, now = Date.now()): P
     observed: snapshot.observed,
     patchFile: snapshot.patchFile,
     refreshIntervalMs: snapshot.refreshIntervalMs,
+    toolChanges: snapshot.toolChanges,
+    toolActivations: snapshot.toolActivations,
     capabilities: snapshot.capabilities,
     trial: snapshot.trial,
     writeEnabled: snapshot.writeEnabled,

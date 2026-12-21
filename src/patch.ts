@@ -204,7 +204,10 @@ function rawString(config: unknown, key: string): string | undefined {
  */
 export function mergeServerConfig(raw: unknown, input: McpServerConfigInput, view: McpServerConfigView): Record<string, unknown> {
   const unchanged = (editorValue: unknown, displayValue: unknown): boolean => {
-    if (editorValue === undefined) return true
+    // The editor omits optional fields when they are cleared/unchecked; treat
+    // that as an explicit removal rather than "keep the raw value", otherwise
+    // clearing args/cwd/timeout/fail-fast/reconnect fields would never land.
+    if (editorValue === undefined) return false
     if (displayValue === null) return false
     return JSON.stringify(editorValue) === JSON.stringify(displayValue)
   }
@@ -231,10 +234,15 @@ export function mergeServerConfig(raw: unknown, input: McpServerConfigInput, vie
   const failFast = unchanged(input.failOnStartupError, view.failOnStartupError)
     ? rawBoolean(raw, 'failOnStartupError') : input.failOnStartupError
   if (failFast === true) merged['failOnStartupError'] = true
+  // Raw managed rows store reconnect under a nested `reconnect` object (what
+  // configViewOf reads); keep the legacy top-level names as a fallback.
+  const rawReconnect = rawObject(raw, 'reconnect')
+  const storedReconnectEnabled = rawBoolean(rawReconnect, 'enabled') ?? rawBoolean(raw, 'reconnectEnabled')
+  const storedReconnectAttempts = rawNumber(rawReconnect, 'maxAttempts') ?? rawNumber(raw, 'reconnectMaxAttempts')
   const reconnectEnabled = unchanged(input.reconnectEnabled, view.reconnectEnabled)
-    ? rawBoolean(raw, 'reconnectEnabled') : input.reconnectEnabled
+    ? storedReconnectEnabled : input.reconnectEnabled
   const reconnectAttempts = unchanged(input.reconnectMaxAttempts, view.reconnectMaxAttempts)
-    ? rawNumber(raw, 'reconnectMaxAttempts') : input.reconnectMaxAttempts
+    ? storedReconnectAttempts : input.reconnectMaxAttempts
   const reconnect: Record<string, unknown> = {}
   if (reconnectEnabled !== undefined) reconnect['enabled'] = reconnectEnabled
   if (reconnectAttempts !== undefined) reconnect['maxAttempts'] = reconnectAttempts
@@ -263,6 +271,12 @@ function rawStringArray(config: unknown, key: string): string[] {
   const value = (config as Record<string, unknown>)[key]
   if (!Array.isArray(value)) return []
   return value.filter((entry): entry is string => typeof entry === 'string')
+}
+
+/** Read a raw object field from serialized loader config. */
+function rawObject(config: unknown, key: string): unknown {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) return undefined
+  return (config as Record<string, unknown>)[key]
 }
 
 /** Read a raw number field from serialized loader config. */

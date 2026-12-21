@@ -260,6 +260,15 @@ export class ManagedMcpRuntime {
     return this.host.probe(this.resolve(record.config), { timeoutMs, ...(signal === undefined ? {} : { signal }) })
   }
 
+  /**
+   * Probe an unsaved config through the official client without storing or
+   * mounting it. Template expansion and validation follow the same path as a
+   * real mount, so kept credential references resolve for the test.
+   */
+  async probeConfig(config: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+    return this.host.probe(this.resolve(config), { timeoutMs, ...(signal === undefined ? {} : { signal }) })
+  }
+
   /** All persisted rows currently loaded by this runtime, in creation order. */
   list(): readonly ManagedServerRecord[] {
     return [...this.records.values()].map(record => ({

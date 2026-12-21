@@ -27,12 +27,14 @@ import { MCP_PANEL_REMOTE } from './remote.ts'
 import { installPanelStyles } from './styles.ts'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type {
+  McpConnectionTestResult,
   McpPanelSnapshot,
   McpTrialResultWire,
   PatchPreview,
   PatchWriteResult,
   ProbeStarted,
   ReloadResult,
+  ToolBaselineAck,
   ToolVisibilityResult,
 } from '../wire.ts'
 
@@ -100,6 +102,13 @@ export async function apply(ctx: ClientContext): Promise<void> {
     }
     const status: McpPanelTabInjected['status'] = async () =>
       unwrap<McpPanelSnapshot>(await scope.remote.mcpWorkbench.status(), 'status')
+    const markToolsRead: McpPanelTabInjected['markToolsRead'] = async () =>
+      unwrap<ToolBaselineAck>(await scope.remote.mcpWorkbench.markToolsRead(), 'markToolsRead')
+    const testConnection: McpPanelTabInjected['testConnection'] = async (serverJson, existingId) =>
+      unwrap<McpConnectionTestResult>(
+        await scope.remote.mcpWorkbench.testConnection(serverJson, existingId),
+        'testConnection',
+      )
     const probe: McpPanelTabInjected['probe'] = async (serverName) =>
       unwrap<ProbeStarted>(await scope.remote.mcpWorkbench.probe(serverName), 'probe')
     const previewPatch: McpPanelTabInjected['previewPatch'] = async (opJson) =>
@@ -121,7 +130,7 @@ export async function apply(ctx: ClientContext): Promise<void> {
       unwrap(await scope.remote.mcpWorkbench.removeManaged(id), 'removeManaged')
     const setManagedEnabled: McpPanelTabInjected['setManagedEnabled'] = async (id, enabled) =>
       unwrap(await scope.remote.mcpWorkbench.setManagedEnabled(id, enabled), 'setManagedEnabled')
-    const injected = (): McpPanelTabInjected => ({ status, probe, previewPatch, writePatch, callTool, reloadServer, setToolHidden, saveManaged, removeManaged, setManagedEnabled })
+    const injected = (): McpPanelTabInjected => ({ status, markToolsRead, testConnection, probe, previewPatch, writePatch, callTool, reloadServer, setToolHidden, saveManaged, removeManaged, setManagedEnabled })
     // Left-sidebar entry: the list id addresses the matching `main` panel key,
     // and the sidebar resolves the row label from this registration's metadata.
     slots.inject('sidebar.panellist', () => slots.register({

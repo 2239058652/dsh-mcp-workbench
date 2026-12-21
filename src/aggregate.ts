@@ -284,6 +284,10 @@ export interface McpAggregateInput {
   facts: McpStatusFacts
   /** Background probe views (may be empty). */
   probes: McpPanelSnapshot['probes']
+  /** Tool changes against the confirmed baseline; defaults to no baseline. */
+  toolChanges?: McpPanelSnapshot['toolChanges']
+  /** First activation times per tool; defaults to none recorded. */
+  toolActivations?: McpPanelSnapshot['toolActivations']
   /** Absolute profile patch-layer path, or null. */
   patchFile: string | null
   /** Suggested panel refresh interval in ms (`0` = on demand). */
@@ -324,6 +328,8 @@ export function aggregateSnapshot(input: McpAggregateInput): McpPanelSnapshot {
     patchFile,
     refreshIntervalMs,
     servers,
+    toolChanges: input.toolChanges ?? { baselineConfirmedAt: null, added: [], removed: [] },
+    toolActivations: input.toolActivations ?? {},
     probes,
     capabilities,
     trial,

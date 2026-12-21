@@ -37,6 +37,29 @@ export interface McpToolView {
   hidden: boolean
 }
 
+/** One tool that appeared or disappeared since the last confirmed baseline. */
+export interface McpToolChangeView {
+  /** Server namespace the tool belongs to. */
+  serverName: string
+  /** Public tool name (`mcp__<server>__<raw>`). */
+  name: string
+  /** Description captured from the current registry or the saved baseline. */
+  description: string
+}
+
+/** Tool changes relative to the last user-confirmed baseline (panel-only facts). */
+export interface McpToolChangesView {
+  /** Epoch ms of the last confirmed baseline; `null` = no baseline recorded yet. */
+  baselineConfirmedAt: number | null
+  /** Currently registered tools absent from the baseline. */
+  added: readonly McpToolChangeView[]
+  /** Baseline tools a currently authoritative server no longer exposes. */
+  removed: readonly McpToolChangeView[]
+}
+
+/** First activation times: server namespace → public tool name → epoch ms. */
+export type McpToolActivations = Readonly<Record<string, Readonly<Record<string, number>>>>
+
 /**
  * Sanitized editing view of one row's config. Secret VALUES never appear:
  * env/header entries are exposed as KEYS only (the editor's "unchanged"
@@ -191,6 +214,10 @@ export interface McpPanelSnapshot {
   refreshIntervalMs: number
   /** One row per server namespace (configured rows first, leftover namespaces last). */
   servers: readonly McpServerView[]
+  /** Current tools compared with the last confirmed baseline. */
+  toolChanges: McpToolChangesView
+  /** First active observation time per tool (panel-only facts). */
+  toolActivations: McpToolActivations
   /** Connectivity probes this process, newest first. */
   probes: readonly McpProbeView[]
   /** Resources availability (bridged by the shipped `dsh-mcp-resources` service) and Prompts (still deferred upstream). */
@@ -261,6 +288,20 @@ export const MCP_PANEL_SNAPSHOT_SCHEMA = z.object({
     exitCode: z.number().int().nullable(),
     stderrTail: z.string().nullable(),
   })),
+  toolChanges: z.object({
+    baselineConfirmedAt: z.number().int().nullable(),
+    added: z.array(z.object({
+      serverName: z.string(),
+      name: z.string(),
+      description: z.string(),
+    })),
+    removed: z.array(z.object({
+      serverName: z.string(),
+      name: z.string(),
+      description: z.string(),
+    })),
+  }),
+  toolActivations: z.record(z.string(), z.record(z.string(), z.number().int().min(0))),
   probes: z.array(z.object({
     id: z.string(),
     serverName: z.string(),
@@ -328,6 +369,87 @@ export const MCP_PANEL_STATUS_DESCRIPTOR = Object.freeze({
   invocation: Object.freeze({ kind: 'direct' }),
   parameters: Object.freeze([]),
   result: Object.freeze(strictCodec('dsh-mcp-workbench/types#McpPanelSnapshot', MCP_PANEL_SNAPSHOT_SCHEMA)),
+  sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
+} as const) satisfies InvocationDescriptor
+
+/** Result of `mcpWorkbench/markToolsRead`: the baseline now in effect. */
+export interface ToolBaselineAck {
+  /** Epoch ms recorded as the new baseline. */
+  confirmedAt: number
+  /** Tools captured in the baseline. */
+  toolCount: number
+}
+
+/** Strict wire schema for {@link ToolBaselineAck}. */
+export const TOOL_BASELINE_ACK_SCHEMA = z.object({
+  confirmedAt: z.number().int(),
+  toolCount: z.number().int(),
+})
+
+/**
+ * The `mcpWorkbench/markToolsRead` invocation descriptor: confirm the current
+ * tool list as the baseline for subsequent additions/removals.
+ */
+export const MCP_PANEL_MARK_TOOLS_READ_DESCRIPTOR = Object.freeze({
+  id: 'dsh-mcp-workbench#mcpWorkbench/markToolsRead',
+  service: 'mcpWorkbench',
+  namespace: 'mcpWorkbench',
+  method: 'markToolsRead',
+  invocation: Object.freeze({ kind: 'direct' }),
+  parameters: Object.freeze([]),
+  result: strictCodec('dsh-mcp-workbench/types#ToolBaselineAck', TOOL_BASELINE_ACK_SCHEMA),
+  sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
+} as const) satisfies InvocationDescriptor
+
+/** Result of `mcpWorkbench/testConnection`: an unsaved config's probe outcome. */
+export interface McpConnectionTestResult {
+  /** Whether the official probe connected and listed tools. */
+  ok: boolean
+  /** Wall-clock duration of the probe in ms. */
+  durationMs: number
+  /** Tools listed by the probe, or null when the probe did not report a count. */
+  toolCount: number | null
+  /** Whether the probe's tool list was capped (so `toolCount` is a lower bound). */
+  truncated: boolean
+  /** Sanitized failure message, or null on success. */
+  error: string | null
+}
+
+/** Strict wire schema for {@link McpConnectionTestResult}. */
+export const MCP_CONNECTION_TEST_RESULT_SCHEMA = z.object({
+  ok: z.boolean(),
+  durationMs: z.number().int().min(0),
+  toolCount: z.number().int().nullable(),
+  truncated: z.boolean(),
+  error: z.string().nullable(),
+})
+
+/**
+ * The `mcpWorkbench/testConnection` invocation descriptor: probe the editor's
+ * current draft config through the official MCP host without saving it.
+ */
+export const MCP_PANEL_TEST_CONNECTION_DESCRIPTOR = Object.freeze({
+  id: 'dsh-mcp-workbench#mcpWorkbench/testConnection',
+  service: 'mcpWorkbench',
+  namespace: 'mcpWorkbench',
+  method: 'testConnection',
+  invocation: Object.freeze({ kind: 'direct' }),
+  parameters: Object.freeze([
+    Object.freeze({
+      name: 'serverJson',
+      wire: 'serverJson',
+      source: 'json',
+      codec: strictCodec('dsh-mcp-workbench/types#TestConnectionServerJson', z.string()),
+    } satisfies InvocationDescriptor['parameters'][number]),
+    Object.freeze({
+      name: 'existingId',
+      wire: 'existingId',
+      source: 'json',
+      codec: strictCodec('dsh-mcp-workbench/types#TestConnectionExistingId', z.string()),
+      acceptsUndefined: true,
+    } satisfies InvocationDescriptor['parameters'][number]),
+  ]),
+  result: strictCodec('dsh-mcp-workbench/types#McpConnectionTestResult', MCP_CONNECTION_TEST_RESULT_SCHEMA),
   sourceLocation: Object.freeze({ file: 'src/wire.ts', line: 1, column: 1 }),
 } as const) satisfies InvocationDescriptor
 
@@ -644,6 +766,8 @@ export const MCP_PANEL_SET_MANAGED_ENABLED_DESCRIPTOR = Object.freeze({
  */
 export const MCP_PANEL_INVOCATIONS = Object.freeze([
   MCP_PANEL_STATUS_DESCRIPTOR,
+  MCP_PANEL_MARK_TOOLS_READ_DESCRIPTOR,
+  MCP_PANEL_TEST_CONNECTION_DESCRIPTOR,
   MCP_PANEL_PROBE_DESCRIPTOR,
   MCP_PANEL_PREVIEW_DESCRIPTOR,
   MCP_PANEL_WRITE_DESCRIPTOR,
