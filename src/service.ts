@@ -915,13 +915,7 @@ private readonly trialCaller = createTrialCaller()
     await replaceOwnedBlock(file, TOOL_FILTER_MARKER, fragment, this.config.backupCount)
     // Adopt the new map before returning: `status()` and the next click both
     // read it, so the panel reflects the write without waiting for a reload.
-    this.hiddenTools = next
-    // Live agents first: a model call admitted after this point already reads
-    // the narrowed schema set. New agents pick it up in disable.ts.
-    this.updateToolMask?.(hiddenToolNames(next))
-    // Unhiding a tool makes it active (and possibly records its first
-    // activation time) even before the panel asks for a fresh snapshot.
-    this.scheduleActivationSweep()
+    this.syncDisabledTools(next)
     const total = Object.values(next).reduce((sum, names) => sum + names.length, 0)
     return {
       serverName,
@@ -931,6 +925,21 @@ private readonly trialCaller = createTrialCaller()
         ? `"${toolName}" is now hidden from the model (${total} tool(s) hidden in total). Applies to this session immediately; the config override is appended to the profile patch layer.`
         : `"${toolName}" is visible to the model again (${total} tool(s) still hidden).`,
     }
+  }
+
+  /**
+   * Adopt a persisted `disabledTools` map without remounting the plugin. Also
+   * called when the Loader commits a volatile config update, so the panel
+   * state, live-agent restrictions, and activation sweep share one path.
+   */
+  syncDisabledTools(hidden: Readonly<Record<string, readonly string[]>>): void {
+    this.hiddenTools = hidden
+    // Live agents first: a model call admitted after this point already reads
+    // the narrowed schema set. New agents pick it up in disable.ts.
+    this.updateToolMask?.(hiddenToolNames(hidden))
+    // Unhiding a tool makes it active (and possibly records its first
+    // activation time) even before the panel asks for a fresh snapshot.
+    this.scheduleActivationSweep()
   }
 
   /** Save a plugin-owned MCP server; the official DSH client mounts it. */

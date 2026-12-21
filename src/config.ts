@@ -131,8 +131,15 @@ export interface ResolvedConfig {
   disabledTools: Readonly<Record<string, readonly string[]>>
 }
 
-/** Schemastery schema for loader-validated configuration. */
-export const Config: z<Config> = z.object({
+/**
+ * Schemastery schema for loader-validated configuration.
+ *
+ * `disabledTools` is volatile: toggling visibility in the panel rewrites the
+ * plugin config row, and the Loader commits volatile-only changes into the
+ * running fiber instead of restarting it. A restart would dispose and remount
+ * every plugin-managed MCP connection, making all tools blink out and back.
+ */
+export const Config = z.object({
   probeEnabled: z.boolean().default(true),
   probeTimeoutMs: z.number().min(1).max(MAX_PROBE_TIMEOUT_MS).default(DEFAULT_PROBE_TIMEOUT_MS),
   maxProbes: z.number().min(1).max(100).default(DEFAULT_MAX_PROBES),
@@ -148,8 +155,21 @@ export const Config: z<Config> = z.object({
   writeVerifyTimeoutMs: z.number().min(100).max(30_000).default(3_000),
   backupCount: z.number().min(1).max(MAX_BACKUP_COUNT).default(DEFAULT_BACKUP_COUNT),
   catalogEntries: z.array(z.any()).default([]),
-  disabledTools: z.dict(z.array(z.string())).default({}),
-})
+  disabledTools: z.dict(z.array(z.string())).default({}).volatile(),
+}) as unknown as z<Config>
+
+/**
+ * Read a config field that may arrive either as a plain value (raw/test config)
+ * or as the live reference Cordis/Schemastery creates for a volatile field.
+ */
+export function unwrapVolatile<T>(
+  value: T | { readonly get: () => T } | undefined,
+): T | undefined {
+  if (typeof value === 'object' && value !== null && typeof (value as { get?: unknown }).get === 'function') {
+    return (value as { get: () => T }).get()
+  }
+  return value as T | undefined
+}
 
 /**
  * Resolve raw config to the runtime policy, re-validating defaults and bounds.
@@ -220,7 +240,7 @@ export function resolveConfig(config: Config | undefined): ResolvedConfig {
     throw new Error(`dsh-mcp-workbench: config.catalogEntries invalid — ${catalogIssues.map(issue => `${issue.field}: ${issue.text}`).join(' ')}`)
   }
   const catalogEntries = catalogOverlay as CatalogEntry[]
-  const disabledTools = resolveDisabledTools(config?.disabledTools)
+  const disabledTools = resolveDisabledTools(unwrapVolatile(config?.disabledTools))
   return Object.freeze({
     probeEnabled,
     probeTimeoutMs,

@@ -33,7 +33,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-jobs'
-import { Config, resolveConfig } from './config.ts'
+import { Config, resolveConfig, unwrapVolatile } from './config.ts'
 import { mcpCommand } from './command.ts'
 import { mcpProbeTool } from './probe.ts'
 import { McpPanelService } from './service.ts'
@@ -188,6 +188,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // now that the upstream status seed has been applied (so a down row's stale
   // registrations are not mistaken for active tools).
   service.primeActivations()
+
+  // `disabledTools` is a volatile Config field: a tool-visibility rewrite is
+  // committed into the running fiber instead of restarting this plugin (and
+  // with it every managed MCP connection). Adopt the committed map here.
+  ctx.on('loader/volatile-update', (paths) => {
+    if (!paths.some(path => path[0] === 'disabledTools')) return
+    const live = (ctx.fiber as unknown as { config?: Config }).config ?? config
+    const next = resolveConfig({
+      ...live,
+      disabledTools: unwrapVolatile(live.disabledTools),
+    } as Config).disabledTools
+    service.syncDisabledTools(next)
+  })
 
   // Hide the configured tools from the model: one schema per visible tool
   // rides in the system prompt, so this is where a disabled tool's token cost

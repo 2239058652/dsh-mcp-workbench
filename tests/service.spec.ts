@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { mcpRow, mountHarness, nestedMcpRow } from './harness.ts'
-import { resolveConfig } from '../src/config.ts'
+import { Config, resolveConfig, unwrapVolatile } from '../src/config.ts'
 
 const HTTP_CONFIG = {
   serverName: 'web',
@@ -364,6 +364,13 @@ describe('config bounds', () => {
     expect(resolveConfig({ outputLanguage: 'es' }).outputLanguage).toBe('es')
     expect(resolveConfig({ outputLanguage: 'pt' }).outputLanguage).toBe('pt')
     expect(resolveConfig({ outputLanguage: 'hi' }).outputLanguage).toBe('hi')
+  })
+
+  it('exposes disabledTools as a volatile field and resolves its live reference', () => {
+    const parsed = Config({ disabledTools: { demo: ['alpha'] } }) as unknown as { disabledTools: unknown }
+    expect(typeof (parsed.disabledTools as { get?: unknown }).get).toBe('function')
+    expect(unwrapVolatile(parsed.disabledTools as never)).toEqual({ demo: ['alpha'] })
+    expect(resolveConfig(parsed as never).disabledTools).toEqual({ demo: ['alpha'] })
   })
 })
 
