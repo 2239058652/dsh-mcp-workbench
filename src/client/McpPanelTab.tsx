@@ -825,6 +825,7 @@ export function McpPanelTab({ status, markToolsRead, testConnection, probe, relo
             {baselineError !== null ? (
               <p className="dmcp-error-text" role="alert">{t('baselineFailed').replace('{message}', baselineError)}</p>
             ) : null}
+            {hiddenError !== null ? <p className="dmcp-error-text" role="alert">{hiddenError}</p> : null}
             <p className="dmcp-hint">{overviewChangesText}</p>
 
             {toolOverviewAdded.length + toolOverviewRemoved.length > 0 ? (
@@ -910,6 +911,17 @@ export function McpPanelTab({ status, markToolsRead, testConnection, probe, relo
                                         : t('toolActivatedAt').replace('{time}', formatLocalTime(activatedAt))}
                                     </span>
                                   </span>
+                                  <label className="dmcp-tool-toggle" title={t('toolVisibleHint')}>
+                                    <input
+                                      type="checkbox"
+                                      checked={!tool.hidden}
+                                      disabled={hiddenBusy[trialKey(row.view.serverName, tool.name)] === true}
+                                      onChange={event => {
+                                        doToggleHidden(row.view.serverName, tool.name, !event.currentTarget.checked)
+                                      }}
+                                    />
+                                    <span>{tool.hidden ? t('toolHidden') : t('toolVisible')}</span>
+                                  </label>
                                 </div>
                                 {tool.description !== '' ? (
                                   <span className="dmcp-tool-description" title={tool.description}>{tool.description}</span>

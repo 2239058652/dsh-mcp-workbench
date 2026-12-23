@@ -241,6 +241,33 @@ describe('tool overview UI', () => {
     expect(text).not.toContain(zh.toolChangesTitle)
   })
 
+  it('toggles tool visibility from the overview checkbox', async () => {
+    let current = snapshot({
+      servers: [server({
+        toolCount: 1,
+        tools: [{ name: 'mcp__demo__alpha', description: 'Alpha', hidden: false }],
+      })],
+      toolActivations: { demo: { mcp__demo__alpha: 1_700_000_000_000 } },
+    })
+    const setToolHidden = vi.fn(async (serverName: string, toolName: string, hidden: boolean) => {
+      current = {
+        ...current,
+        servers: current.servers.map(row => row.serverName === serverName
+          ? { ...row, tools: row.tools.map(tool => tool.name === `mcp__${serverName}__${toolName}` ? { ...tool, hidden } : tool) }
+          : row),
+      }
+      return { serverName, toolName, hidden, note: '' }
+    })
+    const view = await renderTab({ status: async () => current, setToolHidden })
+    await act(async () => { buttonByText(view, zh.toolOverview).click() })
+    await flush()
+    const checkbox = view.querySelector<HTMLInputElement>('.dmcp-tool-groups .dmcp-tool-toggle input')
+    expect(checkbox?.checked).toBe(true)
+    await act(async () => { checkbox?.click() })
+    await flush()
+    expect(setToolHidden).toHaveBeenCalledWith('demo', 'alpha', true)
+  })
+
   it('refreshes activation time after unhiding a tool in the detail dialog', async () => {
     let current = snapshot({
       servers: [server({
